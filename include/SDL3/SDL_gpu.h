@@ -630,6 +630,21 @@ typedef struct SDL_GPUTimestampQueryPool SDL_GPUTimestampQueryPool;
 typedef struct SDL_GPUTilePipeline SDL_GPUTilePipeline;
 
 /**
+ * An opaque handle representing an acceleration structure.
+ *
+ * A bottom level structure holds triangles, a top level structure holds
+ * placed instances of bottom level ones, and a compute shader traces rays
+ * against a top level structure with ray queries (HLSL `RayQuery`). This is a
+ * CityZens extension of SDL GPU; it is not part of upstream SDL.
+ *
+ * \sa SDL_CreateGPUAccelerationStructure
+ * \sa SDL_BuildGPUAccelerationStructures
+ * \sa SDL_BindGPUComputeAccelerationStructures
+ * \sa SDL_ReleaseGPUAccelerationStructure
+ */
+typedef struct SDL_GPUAccelerationStructure SDL_GPUAccelerationStructure;
+
+/**
  * The value of a timestamp the GPU did not sample although its pass
  * completed. Metal does not sample passes that do no work on the GPU.
  *
@@ -1046,6 +1061,7 @@ typedef Uint32 SDL_GPUBufferUsageFlags;
 #define SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ                   (1u << 3) /**< Buffer supports storage reads in graphics stages. */
 #define SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ                    (1u << 4) /**< Buffer supports storage reads in the compute stage. */
 #define SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE                   (1u << 5) /**< Buffer supports storage writes in the compute stage. */
+#define SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_INPUT            (1u << 6) /**< Buffer holds vertices or indices that acceleration structures are built from. Only devices that report SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN create one. */
 
 /**
  * Specifies how a transfer buffer is intended to be used by the client.
@@ -2066,6 +2082,96 @@ typedef struct SDL_GPUTilePipelineCreateInfo
 } SDL_GPUTilePipelineCreateInfo;
 
 /**
+ * Specifies what an acceleration structure holds.
+ *
+ * \sa SDL_CreateGPUAccelerationStructure
+ */
+typedef enum SDL_GPUAccelerationStructureType
+{
+    SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL, /**< Triangles, in their own space. */
+    SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL     /**< Placed instances of bottom level structures. */
+} SDL_GPUAccelerationStructureType;
+
+/**
+ * A structure specifying triangles of a bottom level acceleration structure.
+ *
+ * Creation reads only the formats and counts; a build also reads the buffers,
+ * which must have been created with
+ * SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_INPUT. A CityZens extension of
+ * SDL GPU.
+ *
+ * \sa SDL_CreateGPUAccelerationStructure
+ * \sa SDL_BuildGPUAccelerationStructures
+ */
+typedef struct SDL_GPUAccelerationStructureGeometry
+{
+    SDL_GPUBuffer *vertex_buffer;                /**< The buffer holding the vertex positions. */
+    Uint32 vertex_offset;                        /**< The byte offset of the first position in the vertex buffer. Must be a multiple of vertex_stride. */
+    Uint32 vertex_stride;                        /**< The bytes from one position to the next. Must be a multiple of 4. */
+    Uint32 num_vertices;                         /**< The number of vertices the triangles may use. */
+    SDL_GPUVertexElementFormat vertex_format;    /**< The format of a position, such as SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3. */
+    bool indexed;                                /**< Whether the triangles come from an index buffer; otherwise every three vertices are one. */
+    SDL_GPUIndexElementSize index_element_size;  /**< The size of an index. Ignored without an index buffer. */
+    SDL_GPUBuffer *index_buffer;                 /**< The buffer holding the indices. Ignored without an index buffer. */
+    Uint32 index_offset;                         /**< The byte offset of the first index in the index buffer. Must be a multiple of 4. */
+    Uint32 num_triangles;                        /**< The number of triangles. */
+    bool opaque;                                 /**< Whether a ray hits every triangle; otherwise its shader decides about each candidate hit. */
+} SDL_GPUAccelerationStructureGeometry;
+
+/**
+ * A structure specifying one placed bottom level acceleration structure.
+ *
+ * A CityZens extension of SDL GPU.
+ *
+ * \sa SDL_BuildGPUAccelerationStructures
+ */
+typedef struct SDL_GPUAccelerationStructureInstance
+{
+    float transform[12];                         /**< The object to world transform: three rows of four, the translation in each row's last column. */
+    Uint32 instance_id;                          /**< What a hit reports as the instance's ID (HLSL `InstanceID`), at most 0xFFFFFF. */
+    Uint8 mask;                                  /**< A ray whose own mask shares no bit with this one passes the instance by. */
+    Uint8 padding1;
+    Uint8 padding2;
+    Uint8 padding3;
+    SDL_GPUAccelerationStructure *bottom_level;  /**< The bottom level structure placed here, built before the structure it is placed in. */
+} SDL_GPUAccelerationStructureInstance;
+
+/**
+ * A structure specifying the parameters of an acceleration structure.
+ *
+ * A CityZens extension of SDL GPU.
+ *
+ * \sa SDL_CreateGPUAccelerationStructure
+ */
+typedef struct SDL_GPUAccelerationStructureCreateInfo
+{
+    SDL_GPUAccelerationStructureType type;                    /**< What the structure holds. */
+    const SDL_GPUAccelerationStructureGeometry *geometries;   /**< Bottom level: the formats and counts of its geometries. */
+    Uint32 num_geometries;                                    /**< Bottom level: the number of geometries. */
+    Uint32 max_instances;                                     /**< Top level: the most instances a build places. */
+    bool allow_update;                                        /**< Whether builds may update the structure in place, which is cheaper and traces slower the further its contents move. */
+
+    SDL_PropertiesID props;                                   /**< A properties ID for extensions. Should be 0 if no extensions are needed. */
+} SDL_GPUAccelerationStructureCreateInfo;
+
+/**
+ * A structure specifying one acceleration structure build.
+ *
+ * A CityZens extension of SDL GPU.
+ *
+ * \sa SDL_BuildGPUAccelerationStructures
+ */
+typedef struct SDL_GPUAccelerationStructureBuildInfo
+{
+    SDL_GPUAccelerationStructure *acceleration_structure;     /**< The structure to build. */
+    const SDL_GPUAccelerationStructureGeometry *geometries;   /**< Bottom level: its geometries, with the formats and counts it was created for. */
+    Uint32 num_geometries;                                    /**< Bottom level: the number of geometries. */
+    const SDL_GPUAccelerationStructureInstance *instances;    /**< Top level: the instances to place, read before the call returns. */
+    Uint32 num_instances;                                     /**< Top level: the number of instances. */
+    bool update;                                              /**< Update the structure from its last build, whose counts must be the same. It must have been created with allow_update. */
+} SDL_GPUAccelerationStructureBuildInfo;
+
+/**
  * A structure specifying the parameters of a color target used by a render
  * pass.
  *
@@ -2371,6 +2477,10 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDevice(
  *   SDL_GPUSamplerCreateInfo must be set to false. Disabling optional
  *   features allows the application to run on some older Android devices.
  *   Defaults to true.
+ * - `SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAY_QUERIES_BOOLEAN`: Enable ray
+ *   queries and acceleration structures where the device has them. A device
+ *   without them is still created; SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN
+ *   tells which it is. Defaults to false.
  *
  * These are the current shader format properties:
  *
@@ -2471,6 +2581,7 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDeviceWithProperties(
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN               "SDL.gpu.device.create.feature.depth_clamping"
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN "SDL.gpu.device.create.feature.indirect_draw_first_instance"
 #define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN                   "SDL.gpu.device.create.feature.anisotropy"
+#define SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAY_QUERIES_BOOLEAN                  "SDL.gpu.device.create.feature.ray_queries"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_PRIVATE_BOOLEAN                      "SDL.gpu.device.create.shaders.private"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN                        "SDL.gpu.device.create.shaders.spirv"
 #define SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN                         "SDL.gpu.device.create.shaders.dxbc"
@@ -2696,6 +2807,11 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * `SDL_PROP_GPU_DEVICE_TILE_PIPELINES_BOOLEAN`: true when the device runs
  * tile pipelines (SDL_CreateGPUTilePipeline). Only the Metal backend on an
  * Apple GPU sets it.
+ *
+ * `SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN`: true when compute shaders may
+ * trace rays (SDL_CreateGPUAccelerationStructure): the device was created with
+ * SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAY_QUERIES_BOOLEAN and its GPU and
+ * driver have ray queries. The Metal and Vulkan backends can set it.
  */
 extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUDevice *device);
 
@@ -2755,6 +2871,7 @@ extern SDL_DECLSPEC void * SDLCALL SDL_GetGPUTextureNativeHandle(
 #define SDL_PROP_GPU_DEVICE_METAL_COMMAND_QUEUE_POINTER "SDL.gpu.device.metal.command_queue"
 #define SDL_PROP_GPU_DEVICE_FRAMEBUFFER_FETCH_BOOLEAN   "SDL.gpu.device.framebuffer_fetch"
 #define SDL_PROP_GPU_DEVICE_TILE_PIPELINES_BOOLEAN      "SDL.gpu.device.tile_pipelines"
+#define SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN         "SDL.gpu.device.ray_queries"
 
 
 /* State Creation */
@@ -2792,6 +2909,11 @@ extern SDL_DECLSPEC void * SDLCALL SDL_GetGPUTextureNativeHandle(
  *
  * - `SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING`: a name that can be
  *   displayed in debugging tools.
+ * - `SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER`:
+ *   the number of acceleration structures defined in the shader. They follow
+ *   the read-only storage buffers in SPIR-V resource set 0 and HLSL
+ *   (t[n], space0), and the read-write storage buffers in MSL `[[buffer]]`.
+ *   Defaults to 0.
  *
  * \param device a GPU Context.
  * \param createinfo a struct describing the state of the compute pipeline to
@@ -2808,7 +2930,8 @@ extern SDL_DECLSPEC SDL_GPUComputePipeline * SDLCALL SDL_CreateGPUComputePipelin
     SDL_GPUDevice *device,
     const SDL_GPUComputePipelineCreateInfo *createinfo);
 
-#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING "SDL.gpu.computepipeline.create.name"
+#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING                        "SDL.gpu.computepipeline.create.name"
+#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER "SDL.gpu.computepipeline.create.num_acceleration_structures"
 
 /**
  * Creates a pipeline object to be used in a graphics workflow.
@@ -4865,6 +4988,87 @@ extern SDL_DECLSPEC void SDLCALL SDL_PushGPUTileUniformData(
 extern SDL_DECLSPEC void SDLCALL SDL_DispatchGPUTilePipeline(
     SDL_GPURenderPass *render_pass,
     SDL_GPUTilePipeline *tile_pipeline);
+
+/* Acceleration Structures (CityZens extension) */
+
+/**
+ * Creates an acceleration structure, sized for what it will hold.
+ *
+ * Its contents are undefined until SDL_BuildGPUAccelerationStructures builds
+ * it. Only devices that report SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN create
+ * one; others fail with SDL_Unsupported().
+ *
+ * \param device a GPU context.
+ * \param createinfo a struct describing the acceleration structure to create.
+ * \returns an acceleration structure object on success, or NULL on failure;
+ *          call SDL_GetError() for more information.
+ *
+ * \sa SDL_BuildGPUAccelerationStructures
+ * \sa SDL_ReleaseGPUAccelerationStructure
+ */
+extern SDL_DECLSPEC SDL_GPUAccelerationStructure * SDLCALL SDL_CreateGPUAccelerationStructure(
+    SDL_GPUDevice *device,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo);
+
+/**
+ * Frees the given acceleration structure as soon as it is safe to do so.
+ *
+ * You must not reference the acceleration structure after calling this
+ * function. A top level structure keeps the bottom level ones it was last
+ * built from, so those may be released while it is still traced.
+ *
+ * \param device a GPU context.
+ * \param acceleration_structure an acceleration structure to be destroyed.
+ *
+ * \sa SDL_CreateGPUAccelerationStructure
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPUAccelerationStructure(
+    SDL_GPUDevice *device,
+    SDL_GPUAccelerationStructure *acceleration_structure);
+
+/**
+ * Builds or updates acceleration structures on the GPU.
+ *
+ * The builds of one call run in no particular order, so a top level structure
+ * goes in a later call than the bottom level ones it places. Compute passes
+ * and builds recorded after the call see its results, and earlier ones see
+ * what was there before. Bottom level structures that a later build changes
+ * need a new build of the top level ones that place them.
+ *
+ * This must not be called inside of any pass.
+ *
+ * \param command_buffer a command buffer.
+ * \param build_infos an array of the builds to run, each of a different
+ *                    structure.
+ * \param num_builds the number of builds in the array.
+ *
+ * \sa SDL_CreateGPUAccelerationStructure
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_BuildGPUAccelerationStructures(
+    SDL_GPUCommandBuffer *command_buffer,
+    const SDL_GPUAccelerationStructureBuildInfo *build_infos,
+    Uint32 num_builds);
+
+/**
+ * Binds top level acceleration structures for use on the compute shader.
+ *
+ * The pipeline must have been created with
+ * SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER,
+ * which also tells where the shader finds them.
+ *
+ * \param compute_pass a compute pass handle.
+ * \param first_slot the compute acceleration structure slot to begin binding
+ *                   from.
+ * \param acceleration_structures an array of built top level structures.
+ * \param num_bindings the number of structures to bind from the array.
+ *
+ * \sa SDL_BuildGPUAccelerationStructures
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_BindGPUComputeAccelerationStructures(
+    SDL_GPUComputePass *compute_pass,
+    Uint32 first_slot,
+    SDL_GPUAccelerationStructure *const *acceleration_structures,
+    Uint32 num_bindings);
 
 /* Format Info */
 

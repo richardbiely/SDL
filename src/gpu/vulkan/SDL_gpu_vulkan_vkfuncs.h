@@ -53,6 +53,7 @@ VULKAN_INSTANCE_FUNCTION(vkGetPhysicalDeviceProperties)
 
 // Vulkan 1.1 (Needed for opt-in feature checks)
 VULKAN_INSTANCE_FUNCTION(vkGetPhysicalDeviceFeatures2)
+VULKAN_INSTANCE_FUNCTION(vkGetPhysicalDeviceProperties2)
 
 // VK_KHR_get_physical_device_properties2, needed for KHR_driver_properties
 VULKAN_INSTANCE_FUNCTION(vkGetPhysicalDeviceProperties2KHR)
@@ -168,6 +169,14 @@ VULKAN_DEVICE_FUNCTION(vkResetFences)
 VULKAN_DEVICE_FUNCTION(vkUnmapMemory)
 VULKAN_DEVICE_FUNCTION(vkUpdateDescriptorSets)
 VULKAN_DEVICE_FUNCTION(vkWaitForFences)
+
+// Vulkan 1.2 and VK_KHR_acceleration_structure (NULL unless the device was created with ray queries)
+VULKAN_DEVICE_FUNCTION(vkGetBufferDeviceAddress)
+VULKAN_DEVICE_FUNCTION(vkCmdBuildAccelerationStructuresKHR)
+VULKAN_DEVICE_FUNCTION(vkCreateAccelerationStructureKHR)
+VULKAN_DEVICE_FUNCTION(vkDestroyAccelerationStructureKHR)
+VULKAN_DEVICE_FUNCTION(vkGetAccelerationStructureBuildSizesKHR)
+VULKAN_DEVICE_FUNCTION(vkGetAccelerationStructureDeviceAddressKHR)
 
 // VK_KHR_swapchain
 VULKAN_DEVICE_FUNCTION(vkAcquireNextImageKHR)

@@ -591,6 +591,11 @@ static void SDL_GPU_CheckComputeBindings(SDL_GPUComputePass *compute_pass)
             SDL_assert_release(!"Missing compute read-write storage buffer bbinding!");
         }
     }
+    for (Uint32 i = 0; i < pipeline->numAccelerationStructures; i += 1) {
+        if (!cp->acceleration_structure_bound[i]) {
+            SDL_assert_release(!"Missing compute acceleration structure binding!");
+        }
+    }
 }
 
 // Driver Functions
@@ -1056,6 +1061,16 @@ SDL_GPUComputePipeline *SDL_CreateGPUComputePipeline(
         }
     }
 
+    const Sint64 num_acceleration_structures = SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER, 0);
+    if (num_acceleration_structures < 0 || num_acceleration_structures > MAX_COMPUTE_ACCELERATION_STRUCTURES) {
+        SDL_SetError("Compute pipeline acceleration structure count must be between 0 and MAX_COMPUTE_ACCELERATION_STRUCTURES");
+        return NULL;
+    }
+    if (num_acceleration_structures > 0 && device->CreateAccelerationStructure == NULL) {
+        SDL_Unsupported();
+        return NULL;
+    }
+
     return device->CreateComputePipeline(
         device->driverData,
         createinfo);
@@ -1428,6 +1443,11 @@ SDL_GPUBuffer *SDL_CreateGPUBuffer(
 
     if (createinfo->size < 4) {
         SDL_SetError("Cannot create a buffer with size less than 4 bytes");
+        return NULL;
+    }
+
+    if ((createinfo->usage & SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_INPUT) && device->CreateAccelerationStructure == NULL) {
+        SDL_Unsupported();
         return NULL;
     }
 
@@ -2824,6 +2844,7 @@ void SDL_EndGPUComputePass(
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_only_storage_buffer_bound);
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_write_storage_texture_bound);
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_write_storage_buffer_bound);
+        SDL_zeroa(commandBufferCommonHeader->compute_pass.acceleration_structure_bound);
     }
 }
 
@@ -3886,6 +3907,200 @@ void SDL_DispatchGPUTilePipeline(
     if (RENDERPASS_DEVICE->debug_mode) {
         RENDERPASS_BOUND_PIPELINE = NULL;
     }
+}
+
+// Acceleration Structures (CityZens extension)
+
+SDL_GPUAccelerationStructure *SDL_CreateGPUAccelerationStructure(
+    SDL_GPUDevice *device,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo)
+{
+    CHECK_DEVICE_MAGIC(device, NULL);
+
+    CHECK_PARAM(createinfo == NULL) {
+        SDL_InvalidParamError("createinfo");
+        return NULL;
+    }
+
+    if (device->CreateAccelerationStructure == NULL) {
+        SDL_Unsupported();
+        return NULL;
+    }
+
+    if (createinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+        CHECK_PARAM(createinfo->geometries == NULL || createinfo->num_geometries == 0) {
+            SDL_InvalidParamError("geometries");
+            return NULL;
+        }
+        if (device->debug_mode) {
+            for (Uint32 i = 0; i < createinfo->num_geometries; i += 1) {
+                CHECK_VERTEXELEMENTFORMAT_ENUM_INVALID(createinfo->geometries[i].vertex_format, NULL)
+            }
+        }
+    } else {
+        CHECK_PARAM(createinfo->max_instances == 0) {
+            SDL_InvalidParamError("max_instances");
+            return NULL;
+        }
+    }
+
+    return device->CreateAccelerationStructure(
+        device->driverData,
+        createinfo);
+}
+
+void SDL_ReleaseGPUAccelerationStructure(
+    SDL_GPUDevice *device,
+    SDL_GPUAccelerationStructure *acceleration_structure)
+{
+    CHECK_DEVICE_MAGIC(device, );
+
+    CHECK_PARAM(acceleration_structure == NULL) {
+        return;
+    }
+
+    device->ReleaseAccelerationStructure(
+        device->driverData,
+        acceleration_structure);
+}
+
+static bool SDL_GPU_CheckAccelerationStructureBuild(const SDL_GPUAccelerationStructureBuildInfo *info)
+{
+    const AccelerationStructureCommonHeader *header = (const AccelerationStructureCommonHeader *)info->acceleration_structure;
+
+    if (header == NULL) {
+        SDL_assert_release(!"Cannot build a NULL acceleration structure!");
+        return false;
+    }
+    if (info->update && (!header->allow_update || !header->built)) {
+        SDL_assert_release(!"An acceleration structure update needs allow_update and an earlier build!");
+        return false;
+    }
+    if (header->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+        if (info->geometries == NULL || info->num_geometries != header->num_geometries) {
+            SDL_assert_release(!"A bottom level build must give the geometries the structure was created for!");
+            return false;
+        }
+        for (Uint32 i = 0; i < info->num_geometries; i += 1) {
+            if (info->geometries[i].vertex_buffer == NULL || (info->geometries[i].indexed && info->geometries[i].index_buffer == NULL)) {
+                SDL_assert_release(!"A bottom level build needs its vertex and index buffers!");
+                return false;
+            }
+        }
+    } else {
+        if (info->num_instances > header->max_instances || (info->num_instances > 0 && info->instances == NULL)) {
+            SDL_assert_release(!"A top level build cannot place more instances than the structure was created for!");
+            return false;
+        }
+        if (info->update && info->num_instances != header->num_instances) {
+            SDL_assert_release(!"A top level update must place as many instances as the last build!");
+            return false;
+        }
+        for (Uint32 i = 0; i < info->num_instances; i += 1) {
+            const AccelerationStructureCommonHeader *bottom = (const AccelerationStructureCommonHeader *)info->instances[i].bottom_level;
+            if (bottom == NULL || bottom->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL || !bottom->built) {
+                SDL_assert_release(!"An instance must place a built bottom level acceleration structure!");
+                return false;
+            }
+            if (info->instances[i].instance_id > 0xFFFFFF) {
+                SDL_assert_release(!"An instance ID must fit 24 bits!");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void SDL_BuildGPUAccelerationStructures(
+    SDL_GPUCommandBuffer *command_buffer,
+    const SDL_GPUAccelerationStructureBuildInfo *build_infos,
+    Uint32 num_builds)
+{
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return;
+    }
+    CHECK_PARAM(build_infos == NULL && num_builds > 0) {
+        SDL_InvalidParamError("build_infos");
+        return;
+    }
+
+    if (COMMAND_BUFFER_DEVICE->BuildAccelerationStructures == NULL) {
+        SDL_Unsupported();
+        return;
+    }
+
+    if (COMMAND_BUFFER_DEVICE->debug_mode) {
+        CHECK_COMMAND_BUFFER
+        CHECK_ANY_PASS_IN_PROGRESS("Cannot build acceleration structures during a pass!", )
+        for (Uint32 i = 0; i < num_builds; i += 1) {
+            if (!SDL_GPU_CheckAccelerationStructureBuild(&build_infos[i])) {
+                return;
+            }
+        }
+    }
+
+    if (num_builds == 0) {
+        return;
+    }
+
+    COMMAND_BUFFER_DEVICE->BuildAccelerationStructures(
+        command_buffer,
+        build_infos,
+        num_builds);
+
+    for (Uint32 i = 0; i < num_builds; i += 1) {
+        AccelerationStructureCommonHeader *header = (AccelerationStructureCommonHeader *)build_infos[i].acceleration_structure;
+        header->built = true;
+        header->num_instances = build_infos[i].num_instances;
+    }
+}
+
+void SDL_BindGPUComputeAccelerationStructures(
+    SDL_GPUComputePass *compute_pass,
+    Uint32 first_slot,
+    SDL_GPUAccelerationStructure *const *acceleration_structures,
+    Uint32 num_bindings)
+{
+    CHECK_PARAM(compute_pass == NULL) {
+        SDL_InvalidParamError("compute_pass");
+        return;
+    }
+    CHECK_PARAM(acceleration_structures == NULL && num_bindings > 0) {
+        SDL_InvalidParamError("acceleration_structures");
+        return;
+    }
+    CHECK_PARAM(first_slot + num_bindings > MAX_COMPUTE_ACCELERATION_STRUCTURES) {
+        SDL_SetError("first_slot + num_bindings exceeds MAX_COMPUTE_ACCELERATION_STRUCTURES");
+        return;
+    }
+
+    if (COMPUTEPASS_DEVICE->BindComputeAccelerationStructures == NULL) {
+        SDL_Unsupported();
+        return;
+    }
+
+    if (COMPUTEPASS_DEVICE->debug_mode) {
+        CHECK_COMPUTEPASS
+
+        for (Uint32 i = 0; i < num_bindings; i += 1) {
+            const AccelerationStructureCommonHeader *header = (const AccelerationStructureCommonHeader *)acceleration_structures[i];
+            if (header == NULL || header->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL || !header->built) {
+                SDL_assert_release(!"Only a built top level acceleration structure can be bound!");
+                return;
+            }
+        }
+
+        for (Uint32 i = 0; i < num_bindings; i += 1) {
+            ((ComputePass *)compute_pass)->acceleration_structure_bound[first_slot + i] = true;
+        }
+    }
+
+    COMPUTEPASS_DEVICE->BindComputeAccelerationStructures(
+        COMPUTEPASS_COMMAND_BUFFER,
+        first_slot,
+        acceleration_structures,
+        num_bindings);
 }
 
 Uint32 SDL_CalculateGPUTextureFormatSize(

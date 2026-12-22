@@ -32,6 +32,7 @@
 #define MAX_UNIFORM_BUFFERS_PER_STAGE  4
 #define MAX_COMPUTE_WRITE_TEXTURES     8
 #define MAX_COMPUTE_WRITE_BUFFERS      8
+#define MAX_COMPUTE_ACCELERATION_STRUCTURES 4
 #define UNIFORM_BUFFER_SIZE            32768
 // One uniform buffer holds the longest push the API takes.
 SDL_COMPILE_TIME_ASSERT(uniform_buffer_holds_a_push, SDL_GPU_MAX_UNIFORM_DATA_LENGTH <= UNIFORM_BUFFER_SIZE);
@@ -61,6 +62,7 @@ typedef struct ComputePass
     bool read_only_storage_buffer_bound[MAX_STORAGE_BUFFERS_PER_STAGE];
     bool read_write_storage_texture_bound[MAX_COMPUTE_WRITE_TEXTURES];
     bool read_write_storage_buffer_bound[MAX_COMPUTE_WRITE_BUFFERS];
+    bool acceleration_structure_bound[MAX_COMPUTE_ACCELERATION_STRUCTURES];
 } ComputePass;
 
 typedef struct RenderPass
@@ -134,7 +136,18 @@ typedef struct ComputePipelineCommonHeader
     Uint32 numReadWriteStorageTextures;
     Uint32 numReadWriteStorageBuffers;
     Uint32 numUniformBuffers;
+    Uint32 numAccelerationStructures;
 } ComputePipelineCommonHeader;
+
+typedef struct AccelerationStructureCommonHeader
+{
+    SDL_GPUAccelerationStructureType type;
+    Uint32 num_geometries; // bottom level
+    Uint32 max_instances;  // top level
+    Uint32 num_instances;  // top level: what its last recorded build placed
+    bool allow_update;
+    bool built; // a build of it has been recorded
+} AccelerationStructureCommonHeader;
 
 typedef struct BlitFragmentUniforms
 {
@@ -1209,6 +1222,27 @@ struct SDL_GPUDevice
     void (*DispatchTilePipeline)(
         SDL_GPUCommandBuffer *commandBuffer,
         SDL_GPUTilePipeline *tilePipeline);
+
+    // Acceleration Structures (CityZens extension; NULL when unsupported)
+
+    SDL_GPUAccelerationStructure *(*CreateAccelerationStructure)(
+        SDL_GPURenderer *driverData,
+        const SDL_GPUAccelerationStructureCreateInfo *createinfo);
+
+    void (*ReleaseAccelerationStructure)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUAccelerationStructure *accelerationStructure);
+
+    void (*BuildAccelerationStructures)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        const SDL_GPUAccelerationStructureBuildInfo *buildInfos,
+        Uint32 numBuilds);
+
+    void (*BindComputeAccelerationStructures)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        Uint32 firstSlot,
+        SDL_GPUAccelerationStructure *const *accelerationStructures,
+        Uint32 numBindings);
 
     // Feature Queries
 

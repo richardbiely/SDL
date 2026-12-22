@@ -547,6 +547,20 @@ typedef struct MetalBufferContainer
     char *debugName;
 } MetalBufferContainer;
 
+typedef struct MetalAccelerationStructure
+{
+    AccelerationStructureCommonHeader header;
+
+    id<MTLResource> handle; // an id<MTLAccelerationStructure>
+    NSUInteger scratchSize;
+    // Kept between the builds of a structure that is built again and again
+    id<MTLBuffer> scratch;
+    // Top level: the instance descriptors, written on the CPU by each build
+    MetalBufferContainer *instances;
+    // Top level: the bottom level structures its last build placed
+    NSArray *bottomLevels;
+} MetalAccelerationStructure;
+
 typedef struct MetalUniformBuffer
 {
     id<MTLBuffer> handle;
@@ -596,6 +610,7 @@ typedef struct MetalCommandBuffer
     bool needComputeSamplerBind;
     bool needComputeReadOnlyStorageTextureBind;
     bool needComputeReadOnlyStorageBufferBind;
+    bool needComputeAccelerationStructureBind;
     bool needComputeUniformBufferBind[MAX_UNIFORM_BUFFERS_PER_STAGE];
 
     id<MTLBuffer> vertexBuffers[MAX_VERTEX_BUFFERS];
@@ -620,6 +635,8 @@ typedef struct MetalCommandBuffer
     id<MTLBuffer> computeReadOnlyBuffers[MAX_STORAGE_BUFFERS_PER_STAGE];
     id<MTLTexture> computeReadWriteTextures[MAX_COMPUTE_WRITE_TEXTURES];
     id<MTLBuffer> computeReadWriteBuffers[MAX_COMPUTE_WRITE_BUFFERS];
+    id<MTLResource> computeAccelerationStructures[MAX_COMPUTE_ACCELERATION_STRUCTURES];
+    NSArray *computeBottomLevels[MAX_COMPUTE_ACCELERATION_STRUCTURES]; // what each of those places
     MetalUniformBuffer *computeUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
 
     MetalUniformBuffer *tileUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
@@ -670,6 +687,7 @@ struct MetalRenderer
 
     bool debugMode;
     bool supportsTilePipelines;
+    bool supportsRayQueries;
     SDL_PropertiesID props;
     Uint32 allowedFramesInFlight;
 
@@ -1144,6 +1162,7 @@ static SDL_GPUComputePipeline *METAL_CreateComputePipeline(
         pipeline->header.numReadonlyStorageBuffers = createinfo->num_readonly_storage_buffers;
         pipeline->header.numReadWriteStorageBuffers = createinfo->num_readwrite_storage_buffers;
         pipeline->header.numUniformBuffers = createinfo->num_uniform_buffers;
+        pipeline->header.numAccelerationStructures = (Uint32)SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER, 0);
         pipeline->threadcountX = createinfo->threadcount_x;
         pipeline->threadcountY = createinfo->threadcount_y;
         pipeline->threadcountZ = createinfo->threadcount_z;
@@ -3162,6 +3181,30 @@ static void METAL_INTERNAL_BindComputeResources(
         commandBuffer->needComputeReadOnlyStorageBufferBind = false;
     }
 
+    if (commandBuffer->needComputeAccelerationStructureBind) {
+        if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+            for (Uint32 i = 0; i < computePipeline->header.numAccelerationStructures; i += 1) {
+                NSArray *bottomLevels = commandBuffer->computeBottomLevels[i];
+                [commandBuffer->computeEncoder
+                    setAccelerationStructure:(id<MTLAccelerationStructure>)commandBuffer->computeAccelerationStructures[i]
+                               atBufferIndex:computePipeline->header.numUniformBuffers +
+                                             computePipeline->header.numReadonlyStorageBuffers +
+                                             computePipeline->header.numReadWriteStorageBuffers + i];
+                // A traced structure reaches the ones it places only by address: declare them for
+                // residency and hazards, and keep them until the GPU is done.
+                // ponytail: one call per structure; a residency set when a scene places thousands.
+                for (id<MTLResource> bottomLevel in bottomLevels) {
+                    [commandBuffer->computeEncoder useResource:bottomLevel usage:MTLResourceUsageRead];
+                }
+                [commandBuffer->handle addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                    (void)completed;
+                    (void)bottomLevels;
+                }];
+            }
+        }
+        commandBuffer->needComputeAccelerationStructureBind = false;
+    }
+
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         if (commandBuffer->needComputeUniformBufferBind[i]) {
             if (computePipeline->header.numUniformBuffers > i) {
@@ -3589,6 +3632,7 @@ static void METAL_BindComputePipeline(
         metalCommandBuffer->needComputeSamplerBind = true;
         metalCommandBuffer->needComputeReadOnlyStorageTextureBind = true;
         metalCommandBuffer->needComputeReadOnlyStorageBufferBind = true;
+        metalCommandBuffer->needComputeAccelerationStructureBind = true;
 
         // Bind write-only resources
         if (pipeline->header.numReadWriteStorageTextures > 0) {
@@ -3779,7 +3823,270 @@ static void METAL_EndComputePass(
         for (Uint32 i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
             metalCommandBuffer->computeReadOnlyBuffers[i] = nil;
         }
+        for (Uint32 i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
+            metalCommandBuffer->computeAccelerationStructures[i] = nil;
+            metalCommandBuffer->computeBottomLevels[i] = nil;
+        }
     }
+}
+
+// Acceleration Structures
+
+// This function assumes that it's called from within an autorelease pool
+API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0))
+static MTLAccelerationStructureDescriptor *METAL_INTERNAL_BottomLevelDescriptor(
+    const SDL_GPUAccelerationStructureGeometry *geometries,
+    Uint32 numGeometries,
+    bool allowUpdate)
+{
+    NSMutableArray *descriptors = [NSMutableArray arrayWithCapacity:numGeometries];
+    for (Uint32 i = 0; i < numGeometries; i += 1) {
+        const SDL_GPUAccelerationStructureGeometry *geometry = &geometries[i];
+        MTLAccelerationStructureTriangleGeometryDescriptor *triangles = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        // Creation asks for sizes only and may leave the buffers out.
+        if (geometry->vertex_buffer != NULL) {
+            triangles.vertexBuffer = ((MetalBufferContainer *)geometry->vertex_buffer)->activeBuffer->handle;
+            triangles.vertexBufferOffset = geometry->vertex_offset;
+        }
+        triangles.vertexStride = geometry->vertex_stride;
+        // Attribute formats have the vertex formats' values.
+        triangles.vertexFormat = (MTLAttributeFormat)SDLToMetal_VertexFormat[geometry->vertex_format];
+        if (geometry->indexed) {
+            if (geometry->index_buffer != NULL) {
+                triangles.indexBuffer = ((MetalBufferContainer *)geometry->index_buffer)->activeBuffer->handle;
+                triangles.indexBufferOffset = geometry->index_offset;
+            }
+            triangles.indexType = SDLToMetal_IndexType[geometry->index_element_size];
+        }
+        triangles.triangleCount = geometry->num_triangles;
+        triangles.opaque = geometry->opaque;
+        [descriptors addObject:triangles];
+    }
+
+    MTLPrimitiveAccelerationStructureDescriptor *descriptor = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    descriptor.geometryDescriptors = descriptors;
+    descriptor.usage = allowUpdate ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
+    return descriptor;
+}
+
+// This function assumes that it's called from within an autorelease pool
+API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0))
+static MTLAccelerationStructureDescriptor *METAL_INTERNAL_TopLevelDescriptor(
+    id<MTLBuffer> instances,
+    Uint32 numInstances,
+    NSArray *bottomLevels,
+    bool allowUpdate)
+{
+    MTLInstanceAccelerationStructureDescriptor *descriptor = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    descriptor.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+    descriptor.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+    descriptor.instanceDescriptorBuffer = instances;
+    descriptor.instanceCount = numInstances;
+    descriptor.instancedAccelerationStructures = bottomLevels;
+    descriptor.usage = allowUpdate ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
+    return descriptor;
+}
+
+static void METAL_ReleaseAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    SDL_GPUAccelerationStructure *accelerationStructure)
+{
+    @autoreleasepool {
+        MetalAccelerationStructure *structure = (MetalAccelerationStructure *)accelerationStructure;
+
+        // Command buffers that still use the native objects hold references of their own.
+        if (structure->instances != NULL) {
+            METAL_ReleaseBuffer(driverData, (SDL_GPUBuffer *)structure->instances);
+        }
+        structure->handle = nil;
+        structure->scratch = nil;
+        structure->bottomLevels = nil;
+        SDL_free(structure);
+    }
+}
+
+API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0))
+static SDL_GPUAccelerationStructure *METAL_CreateAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        const bool isTopLevel = createinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL;
+        MetalAccelerationStructure *structure = SDL_calloc(1, sizeof(MetalAccelerationStructure));
+        MTLAccelerationStructureDescriptor *descriptor;
+
+        structure->header.type = createinfo->type;
+        structure->header.allow_update = createinfo->allow_update;
+        if (isTopLevel) {
+            structure->header.max_instances = createinfo->max_instances;
+            structure->instances = METAL_INTERNAL_CreateBufferContainer(
+                renderer,
+                createinfo->max_instances * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor),
+                false,
+                true,
+                NULL);
+            if (structure->instances->activeBuffer == NULL) {
+                METAL_INTERNAL_DestroyBufferContainer(structure->instances);
+                SDL_free(structure);
+                return NULL;
+            }
+            descriptor = METAL_INTERNAL_TopLevelDescriptor(
+                structure->instances->activeBuffer->handle,
+                createinfo->max_instances,
+                @[],
+                createinfo->allow_update);
+        } else {
+            structure->header.num_geometries = createinfo->num_geometries;
+            descriptor = METAL_INTERNAL_BottomLevelDescriptor(
+                createinfo->geometries,
+                createinfo->num_geometries,
+                createinfo->allow_update);
+        }
+
+        MTLAccelerationStructureSizes sizes = [renderer->device accelerationStructureSizesWithDescriptor:descriptor];
+        structure->scratchSize = createinfo->allow_update ? SDL_max(sizes.buildScratchBufferSize, sizes.refitScratchBufferSize) : sizes.buildScratchBufferSize;
+        structure->handle = [renderer->device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+        if (structure->handle == nil) {
+            METAL_ReleaseAccelerationStructure(driverData, (SDL_GPUAccelerationStructure *)structure);
+            SET_STRING_ERROR_AND_RETURN("Could not create acceleration structure", NULL);
+        }
+
+        return (SDL_GPUAccelerationStructure *)structure;
+    }
+}
+
+// Writes the instance descriptors a top level build reads, and keeps the structures they place.
+// This function assumes that it's called from within an autorelease pool
+API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0))
+static MetalBuffer *METAL_INTERNAL_WriteInstances(
+    MetalRenderer *renderer,
+    MetalAccelerationStructure *structure,
+    const SDL_GPUAccelerationStructureInstance *instances,
+    Uint32 numInstances)
+{
+    // Builds still in flight read the descriptors they were recorded with.
+    MetalBuffer *buffer = METAL_INTERNAL_PrepareBufferForWrite(renderer, structure->instances, true);
+    if (buffer == NULL) {
+        return NULL;
+    }
+
+    MTLAccelerationStructureUserIDInstanceDescriptor *descriptors = [buffer->handle contents];
+    NSMutableOrderedSet *bottomLevels = [NSMutableOrderedSet orderedSet];
+    const MetalAccelerationStructure *last = NULL;
+    Uint32 lastIndex = 0;
+    for (Uint32 i = 0; i < numInstances; i += 1) {
+        const SDL_GPUAccelerationStructureInstance *instance = &instances[i];
+        const MetalAccelerationStructure *bottomLevel = (const MetalAccelerationStructure *)instance->bottom_level;
+        if (bottomLevel != last) {
+            [bottomLevels addObject:bottomLevel->handle];
+            lastIndex = (Uint32)[bottomLevels indexOfObject:bottomLevel->handle];
+            last = bottomLevel;
+        }
+        MTLAccelerationStructureUserIDInstanceDescriptor descriptor;
+        SDL_zero(descriptor);
+        for (Uint32 column = 0; column < 4; column += 1) {
+            for (Uint32 row = 0; row < 3; row += 1) {
+                descriptor.transformationMatrix.columns[column].elements[row] = instance->transform[row * 4 + column];
+            }
+        }
+        descriptor.mask = instance->mask;
+        descriptor.accelerationStructureIndex = lastIndex;
+        descriptor.userID = instance->instance_id;
+        descriptors[i] = descriptor;
+    }
+    structure->bottomLevels = [bottomLevels array];
+    return buffer;
+}
+
+API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0))
+static void METAL_BuildAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUAccelerationStructureBuildInfo *buildInfos,
+    Uint32 numBuilds)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MetalRenderer *renderer = metalCommandBuffer->renderer;
+        // Every buffer and structure here is hazard tracked, so an encoder waits for the ones it
+        // reads from; the builds inside one are unordered.
+        id<MTLAccelerationStructureCommandEncoder> encoder = [metalCommandBuffer->handle accelerationStructureCommandEncoder];
+
+        for (Uint32 i = 0; i < numBuilds; i += 1) {
+            const SDL_GPUAccelerationStructureBuildInfo *info = &buildInfos[i];
+            MetalAccelerationStructure *structure = (MetalAccelerationStructure *)info->acceleration_structure;
+            id<MTLAccelerationStructure> handle = (id<MTLAccelerationStructure>)structure->handle;
+            const bool isTopLevel = structure->header.type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL;
+            MTLAccelerationStructureDescriptor *descriptor;
+
+            if (isTopLevel) {
+                MetalBuffer *instances = METAL_INTERNAL_WriteInstances(renderer, structure, info->instances, info->num_instances);
+                if (instances == NULL) {
+                    continue;
+                }
+                METAL_INTERNAL_TrackBuffer(metalCommandBuffer, instances);
+                descriptor = METAL_INTERNAL_TopLevelDescriptor(
+                    instances->handle,
+                    info->num_instances,
+                    structure->bottomLevels,
+                    structure->header.allow_update);
+            } else {
+                for (Uint32 j = 0; j < info->num_geometries; j += 1) {
+                    METAL_INTERNAL_TrackBuffer(metalCommandBuffer, ((MetalBufferContainer *)info->geometries[j].vertex_buffer)->activeBuffer);
+                    if (info->geometries[j].indexed) {
+                        METAL_INTERNAL_TrackBuffer(metalCommandBuffer, ((MetalBufferContainer *)info->geometries[j].index_buffer)->activeBuffer);
+                    }
+                }
+                descriptor = METAL_INTERNAL_BottomLevelDescriptor(
+                    info->geometries,
+                    info->num_geometries,
+                    structure->header.allow_update);
+            }
+
+            id<MTLBuffer> scratch = structure->scratch;
+            if (scratch == nil) {
+                scratch = [renderer->device newBufferWithLength:structure->scratchSize options:MTLResourceStorageModePrivate];
+                if (scratch == nil) {
+                    SDL_LogError(SDL_LOG_CATEGORY_GPU, "Could not create acceleration structure scratch buffer");
+                    continue;
+                }
+                if (isTopLevel || structure->header.allow_update) {
+                    structure->scratch = scratch;
+                }
+            }
+
+            if (info->update) {
+                [encoder refitAccelerationStructure:handle
+                                         descriptor:descriptor
+                                        destination:handle
+                                      scratchBuffer:scratch
+                                scratchBufferOffset:0];
+            } else {
+                [encoder buildAccelerationStructure:handle
+                                         descriptor:descriptor
+                                      scratchBuffer:scratch
+                                scratchBufferOffset:0];
+            }
+        }
+
+        [encoder endEncoding];
+    }
+}
+
+static void METAL_BindComputeAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    Uint32 firstSlot,
+    SDL_GPUAccelerationStructure *const *accelerationStructures,
+    Uint32 numBindings)
+{
+    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+
+    for (Uint32 i = 0; i < numBindings; i += 1) {
+        const MetalAccelerationStructure *structure = (const MetalAccelerationStructure *)accelerationStructures[i];
+        metalCommandBuffer->computeAccelerationStructures[firstSlot + i] = structure->handle;
+        metalCommandBuffer->computeBottomLevels[firstSlot + i] = structure->bottomLevels;
+    }
+    metalCommandBuffer->needComputeAccelerationStructureBind = true;
 }
 
 // Fence Cleanup
@@ -3905,6 +4212,10 @@ static void METAL_INTERNAL_CleanCommandBuffer(
     for (i = 0; i < MAX_COMPUTE_WRITE_BUFFERS; i += 1) {
         commandBuffer->computeReadWriteBuffers[i] = nil;
     }
+    for (i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
+        commandBuffer->computeAccelerationStructures[i] = nil;
+        commandBuffer->computeBottomLevels[i] = nil;
+    }
 
     commandBuffer->needVertexBufferBind = false;
     commandBuffer->needVertexSamplerBind = false;
@@ -3920,6 +4231,7 @@ static void METAL_INTERNAL_CleanCommandBuffer(
     commandBuffer->needComputeSamplerBind = false;
     commandBuffer->needComputeReadOnlyStorageBufferBind = false;
     commandBuffer->needComputeReadOnlyStorageTextureBind = false;
+    commandBuffer->needComputeAccelerationStructureBind = false;
     SDL_zeroa(commandBuffer->needComputeUniformBufferBind);
 
     // Drop the command buffer's reference to the fence. A cancelled
@@ -5034,6 +5346,11 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             renderer->supportsTilePipelines = [device supportsFamily:MTLGPUFamilyApple4];
         }
         SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_TILE_PIPELINES_BOOLEAN, renderer->supportsTilePipelines);
+        if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+            renderer->supportsRayQueries = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAY_QUERIES_BOOLEAN, false) &&
+                                           device.supportsRaytracing;
+        }
+        SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN, renderer->supportsRayQueries);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");
         }
@@ -5123,6 +5440,14 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
             result->ReleaseTilePipeline = METAL_ReleaseTilePipeline;
             result->PushTileUniformData = METAL_PushTileUniformData;
             result->DispatchTilePipeline = METAL_DispatchTilePipeline;
+        }
+        if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+            if (renderer->supportsRayQueries) {
+                result->CreateAccelerationStructure = METAL_CreateAccelerationStructure;
+                result->ReleaseAccelerationStructure = METAL_ReleaseAccelerationStructure;
+                result->BuildAccelerationStructures = METAL_BuildAccelerationStructures;
+                result->BindComputeAccelerationStructures = METAL_BindComputeAccelerationStructures;
+            }
         }
         result->driverData = (SDL_GPURenderer *)renderer;
         result->shader_formats = SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB;

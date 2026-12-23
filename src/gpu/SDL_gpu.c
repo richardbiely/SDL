@@ -603,6 +603,13 @@ static void SDL_GPU_CheckComputeBindings(SDL_GPUComputePass *compute_pass)
             SDL_assert_release(!"The bound compute texture array is longer than the pipeline's!");
         }
     }
+    if (pipeline->storageBufferArraySize > 0) {
+        if (cp->num_array_storage_buffers_bound == 0) {
+            SDL_assert_release(!"Missing compute storage buffer array binding!");
+        } else if (cp->num_array_storage_buffers_bound > pipeline->storageBufferArraySize) {
+            SDL_assert_release(!"The bound compute storage buffer array is longer than the pipeline's!");
+        }
+    }
 }
 
 // Driver Functions
@@ -1082,7 +1089,13 @@ SDL_GPUComputePipeline *SDL_CreateGPUComputePipeline(
         SDL_SetError("Compute pipeline texture array size must be between 0 and MAX_COMPUTE_TEXTURE_ARRAY_SIZE");
         return NULL;
     }
-    if (texture_array_size > 0 && device->BindComputeTextureArray == NULL) {
+    const Sint64 storage_buffer_array_size = SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_STORAGE_BUFFER_ARRAY_SIZE_NUMBER, 0);
+    if (storage_buffer_array_size < 0 || storage_buffer_array_size > MAX_COMPUTE_STORAGE_BUFFER_ARRAY_SIZE) {
+        SDL_SetError("Compute pipeline storage buffer array size must be between 0 and MAX_COMPUTE_STORAGE_BUFFER_ARRAY_SIZE");
+        return NULL;
+    }
+    if ((texture_array_size > 0 && device->BindComputeTextureArray == NULL) ||
+        (storage_buffer_array_size > 0 && device->BindComputeStorageBufferArray == NULL)) {
         SDL_Unsupported();
         return NULL;
     }
@@ -2862,6 +2875,7 @@ void SDL_EndGPUComputePass(
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_write_storage_buffer_bound);
         SDL_zeroa(commandBufferCommonHeader->compute_pass.acceleration_structure_bound);
         commandBufferCommonHeader->compute_pass.num_array_textures_bound = 0;
+        commandBufferCommonHeader->compute_pass.num_array_storage_buffers_bound = 0;
     }
 }
 
@@ -4161,6 +4175,40 @@ void SDL_BindGPUComputeTextureArray(
         COMPUTEPASS_COMMAND_BUFFER,
         textures,
         num_textures);
+}
+
+void SDL_BindGPUComputeStorageBufferArray(
+    SDL_GPUComputePass *compute_pass,
+    SDL_GPUBuffer *const *storage_buffers,
+    Uint32 num_buffers)
+{
+    CHECK_PARAM(compute_pass == NULL) {
+        SDL_InvalidParamError("compute_pass");
+        return;
+    }
+    CHECK_PARAM(storage_buffers == NULL) {
+        SDL_InvalidParamError("storage_buffers");
+        return;
+    }
+    CHECK_PARAM(num_buffers == 0 || num_buffers > MAX_COMPUTE_STORAGE_BUFFER_ARRAY_SIZE) {
+        SDL_SetError("num_buffers must be between 1 and MAX_COMPUTE_STORAGE_BUFFER_ARRAY_SIZE");
+        return;
+    }
+
+    if (COMPUTEPASS_DEVICE->BindComputeStorageBufferArray == NULL) {
+        SDL_Unsupported();
+        return;
+    }
+
+    if (COMPUTEPASS_DEVICE->debug_mode) {
+        CHECK_COMPUTEPASS
+        ((ComputePass *)compute_pass)->num_array_storage_buffers_bound = num_buffers;
+    }
+
+    COMPUTEPASS_DEVICE->BindComputeStorageBufferArray(
+        COMPUTEPASS_COMMAND_BUFFER,
+        storage_buffers,
+        num_buffers);
 }
 
 Uint32 SDL_CalculateGPUTextureFormatSize(

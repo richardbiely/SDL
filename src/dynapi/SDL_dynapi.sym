@@ -1285,6 +1285,7 @@ SDL3_0.0.0 {
     SDL_BuildGPUAccelerationStructures;
     SDL_BindGPUComputeAccelerationStructures;
     SDL_BindGPUComputeTextureArray;
+    SDL_BindGPUComputeStorageBufferArray;
     SDL_GetGPUCommandBufferNativeHandle;
     SDL_GetGPUTextureNativeHandle;
     # extra symbols go here (don't modify this line)

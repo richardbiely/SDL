@@ -612,6 +612,7 @@ typedef struct MetalCommandBuffer
     bool needComputeReadOnlyStorageBufferBind;
     bool needComputeAccelerationStructureBind;
     bool needComputeTextureArrayBind;
+    bool needComputeStorageBufferArrayBind;
     bool needComputeUniformBufferBind[MAX_UNIFORM_BUFFERS_PER_STAGE];
 
     id<MTLBuffer> vertexBuffers[MAX_VERTEX_BUFFERS];
@@ -639,6 +640,7 @@ typedef struct MetalCommandBuffer
     id<MTLResource> computeAccelerationStructures[MAX_COMPUTE_ACCELERATION_STRUCTURES];
     NSArray *computeBottomLevels[MAX_COMPUTE_ACCELERATION_STRUCTURES]; // what each of those places
     id<MTLBuffer> computeTextureArray; // the bound textures' resource IDs
+    id<MTLBuffer> computeStorageBufferArray; // the bound buffers' addresses
     MetalUniformBuffer *computeUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
 
     MetalUniformBuffer *tileUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
@@ -1166,6 +1168,7 @@ static SDL_GPUComputePipeline *METAL_CreateComputePipeline(
         pipeline->header.numUniformBuffers = createinfo->num_uniform_buffers;
         pipeline->header.numAccelerationStructures = (Uint32)SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER, 0);
         pipeline->header.textureArraySize = (Uint32)SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_TEXTURE_ARRAY_SIZE_NUMBER, 0);
+        pipeline->header.storageBufferArraySize = (Uint32)SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_STORAGE_BUFFER_ARRAY_SIZE_NUMBER, 0);
         pipeline->threadcountX = createinfo->threadcount_x;
         pipeline->threadcountY = createinfo->threadcount_y;
         pipeline->threadcountZ = createinfo->threadcount_z;
@@ -3220,6 +3223,19 @@ static void METAL_INTERNAL_BindComputeResources(
         commandBuffer->needComputeTextureArrayBind = false;
     }
 
+    if (commandBuffer->needComputeStorageBufferArrayBind) {
+        if (computePipeline->header.storageBufferArraySize > 0) {
+            [commandBuffer->computeEncoder setBuffer:commandBuffer->computeStorageBufferArray
+                                              offset:0
+                                             atIndex:computePipeline->header.numUniformBuffers +
+                                                     computePipeline->header.numReadonlyStorageBuffers +
+                                                     computePipeline->header.numReadWriteStorageBuffers +
+                                                     computePipeline->header.numAccelerationStructures +
+                                                     (computePipeline->header.textureArraySize > 0 ? 1 : 0)];
+        }
+        commandBuffer->needComputeStorageBufferArrayBind = false;
+    }
+
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         if (commandBuffer->needComputeUniformBufferBind[i]) {
             if (computePipeline->header.numUniformBuffers > i) {
@@ -3649,6 +3665,7 @@ static void METAL_BindComputePipeline(
         metalCommandBuffer->needComputeReadOnlyStorageBufferBind = true;
         metalCommandBuffer->needComputeAccelerationStructureBind = true;
         metalCommandBuffer->needComputeTextureArrayBind = true;
+        metalCommandBuffer->needComputeStorageBufferArrayBind = true;
 
         // Bind write-only resources
         if (pipeline->header.numReadWriteStorageTextures > 0) {
@@ -3844,6 +3861,7 @@ static void METAL_EndComputePass(
             metalCommandBuffer->computeBottomLevels[i] = nil;
         }
         metalCommandBuffer->computeTextureArray = nil;
+        metalCommandBuffer->computeStorageBufferArray = nil;
     }
 }
 
@@ -4137,6 +4155,35 @@ static void METAL_BindComputeTextureArray(
     }
 }
 
+API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0))
+static void METAL_BindComputeStorageBufferArray(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUBuffer *const *storageBuffers,
+    Uint32 numBuffers)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        id<MTLBuffer> array = [metalCommandBuffer->renderer->device
+            newBufferWithLength:numBuffers * sizeof(Uint64)
+                        options:MTLResourceStorageModeShared];
+        if (array == nil) {
+            SDL_LogError(SDL_LOG_CATEGORY_GPU, "Could not create storage buffer array buffer");
+            return;
+        }
+
+        Uint64 *addresses = [array contents];
+        for (Uint32 i = 0; i < numBuffers; i += 1) {
+            MetalBuffer *buffer = ((MetalBufferContainer *)storageBuffers[i])->activeBuffer;
+            addresses[i] = buffer->handle.gpuAddress;
+            // The shader reaches it only by its address: declare it for residency and hazards.
+            [metalCommandBuffer->computeEncoder useResource:buffer->handle usage:MTLResourceUsageRead];
+            METAL_INTERNAL_TrackBuffer(metalCommandBuffer, buffer);
+        }
+        metalCommandBuffer->computeStorageBufferArray = array;
+        metalCommandBuffer->needComputeStorageBufferArrayBind = true;
+    }
+}
+
 // Fence Cleanup
 
 static void METAL_INTERNAL_ReleaseFenceToPool(
@@ -4265,6 +4312,7 @@ static void METAL_INTERNAL_CleanCommandBuffer(
         commandBuffer->computeBottomLevels[i] = nil;
     }
     commandBuffer->computeTextureArray = nil;
+    commandBuffer->computeStorageBufferArray = nil;
 
     commandBuffer->needVertexBufferBind = false;
     commandBuffer->needVertexSamplerBind = false;
@@ -4282,6 +4330,7 @@ static void METAL_INTERNAL_CleanCommandBuffer(
     commandBuffer->needComputeReadOnlyStorageTextureBind = false;
     commandBuffer->needComputeAccelerationStructureBind = false;
     commandBuffer->needComputeTextureArrayBind = false;
+    commandBuffer->needComputeStorageBufferArrayBind = false;
     SDL_zeroa(commandBuffer->needComputeUniformBufferBind);
 
     // Drop the command buffer's reference to the fence. A cancelled
@@ -5498,6 +5547,7 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
                 result->BuildAccelerationStructures = METAL_BuildAccelerationStructures;
                 result->BindComputeAccelerationStructures = METAL_BindComputeAccelerationStructures;
                 result->BindComputeTextureArray = METAL_BindComputeTextureArray;
+                result->BindComputeStorageBufferArray = METAL_BindComputeStorageBufferArray;
             }
         }
         result->driverData = (SDL_GPURenderer *)renderer;

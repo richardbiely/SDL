@@ -2812,8 +2812,9 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * trace rays (SDL_CreateGPUAccelerationStructure): the device was created with
  * SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAY_QUERIES_BOOLEAN and its GPU and
  * driver have ray queries. The Metal and Vulkan backends can set it. Such a
- * device also binds texture arrays (SDL_BindGPUComputeTextureArray), because
- * what a ray hits decides which texture its shader reads.
+ * device also binds arrays of textures (SDL_BindGPUComputeTextureArray) and of
+ * storage buffers (SDL_BindGPUComputeStorageBufferArray), because what a ray
+ * hits decides which of them its shader reads.
  */
 extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUDevice *device);
 
@@ -2921,6 +2922,11 @@ extern SDL_DECLSPEC void * SDLCALL SDL_GetGPUTextureNativeHandle(
  *   texture array, which is binding 0 of SPIR-V resource set 3, `t0, space3`
  *   in HLSL, and in MSL a buffer of texture handles after the acceleration
  *   structures. Defaults to 0, a shader without one.
+ * - `SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_STORAGE_BUFFER_ARRAY_SIZE_NUMBER`: the
+ *   most buffers SDL_BindGPUComputeStorageBufferArray binds to the shader's
+ *   unsized array of read-only storage buffers, which is binding 0 of SPIR-V
+ *   resource set 4, `t0, space4` in HLSL, and in MSL a buffer of addresses after
+ *   the texture array's. Defaults to 0, a shader without one.
  *
  * \param device a GPU Context.
  * \param createinfo a struct describing the state of the compute pipeline to
@@ -2940,6 +2946,7 @@ extern SDL_DECLSPEC SDL_GPUComputePipeline * SDLCALL SDL_CreateGPUComputePipelin
 #define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING                        "SDL.gpu.computepipeline.create.name"
 #define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER "SDL.gpu.computepipeline.create.num_acceleration_structures"
 #define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_TEXTURE_ARRAY_SIZE_NUMBER          "SDL.gpu.computepipeline.create.texture_array_size"
+#define SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_STORAGE_BUFFER_ARRAY_SIZE_NUMBER   "SDL.gpu.computepipeline.create.storage_buffer_array_size"
 
 /**
  * Creates a pipeline object to be used in a graphics workflow.
@@ -5104,6 +5111,28 @@ extern SDL_DECLSPEC void SDLCALL SDL_BindGPUComputeTextureArray(
     SDL_GPUComputePass *compute_pass,
     SDL_GPUTexture *const *textures,
     Uint32 num_textures);
+
+/**
+ * Binds the read-only storage buffers a compute shader picks from by index.
+ *
+ * This is SDL_BindGPUComputeTextureArray for buffers: the shader declares them
+ * as one unsized array (HLSL `StructuredBuffer<uint> Buffers[] : register(t0,
+ * space4)`, of any one element type), and the pipeline must have been created
+ * with SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_STORAGE_BUFFER_ARRAY_SIZE_NUMBER. No
+ * buffer of the array may also be written in the same compute pass.
+ *
+ * Only devices that report SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN create such a
+ * pipeline. A CityZens extension of SDL GPU.
+ *
+ * \param compute_pass a compute pass handle.
+ * \param storage_buffers an array of buffers, each created with
+ *                        SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ.
+ * \param num_buffers the number of buffers in the array.
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_BindGPUComputeStorageBufferArray(
+    SDL_GPUComputePass *compute_pass,
+    SDL_GPUBuffer *const *storage_buffers,
+    Uint32 num_buffers);
 
 /* Format Info */
 

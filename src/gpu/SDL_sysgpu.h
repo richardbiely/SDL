@@ -33,6 +33,7 @@
 #define MAX_COMPUTE_WRITE_TEXTURES     8
 #define MAX_COMPUTE_WRITE_BUFFERS      8
 #define MAX_COMPUTE_ACCELERATION_STRUCTURES 4
+#define MAX_COMPUTE_TEXTURE_ARRAY_SIZE 4096
 #define UNIFORM_BUFFER_SIZE            32768
 // One uniform buffer holds the longest push the API takes.
 SDL_COMPILE_TIME_ASSERT(uniform_buffer_holds_a_push, SDL_GPU_MAX_UNIFORM_DATA_LENGTH <= UNIFORM_BUFFER_SIZE);
@@ -63,6 +64,7 @@ typedef struct ComputePass
     bool read_write_storage_texture_bound[MAX_COMPUTE_WRITE_TEXTURES];
     bool read_write_storage_buffer_bound[MAX_COMPUTE_WRITE_BUFFERS];
     bool acceleration_structure_bound[MAX_COMPUTE_ACCELERATION_STRUCTURES];
+    Uint32 num_array_textures_bound;
 } ComputePass;
 
 typedef struct RenderPass
@@ -137,6 +139,7 @@ typedef struct ComputePipelineCommonHeader
     Uint32 numReadWriteStorageBuffers;
     Uint32 numUniformBuffers;
     Uint32 numAccelerationStructures;
+    Uint32 textureArraySize;
 } ComputePipelineCommonHeader;
 
 typedef struct AccelerationStructureCommonHeader
@@ -1243,6 +1246,11 @@ struct SDL_GPUDevice
         Uint32 firstSlot,
         SDL_GPUAccelerationStructure *const *accelerationStructures,
         Uint32 numBindings);
+
+    void (*BindComputeTextureArray)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUTexture *const *textures,
+        Uint32 numTextures);
 
     // Feature Queries
 

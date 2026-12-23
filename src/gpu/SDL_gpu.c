@@ -596,6 +596,13 @@ static void SDL_GPU_CheckComputeBindings(SDL_GPUComputePass *compute_pass)
             SDL_assert_release(!"Missing compute acceleration structure binding!");
         }
     }
+    if (pipeline->textureArraySize > 0) {
+        if (cp->num_array_textures_bound == 0) {
+            SDL_assert_release(!"Missing compute texture array binding!");
+        } else if (cp->num_array_textures_bound > pipeline->textureArraySize) {
+            SDL_assert_release(!"The bound compute texture array is longer than the pipeline's!");
+        }
+    }
 }
 
 // Driver Functions
@@ -1067,6 +1074,15 @@ SDL_GPUComputePipeline *SDL_CreateGPUComputePipeline(
         return NULL;
     }
     if (num_acceleration_structures > 0 && device->CreateAccelerationStructure == NULL) {
+        SDL_Unsupported();
+        return NULL;
+    }
+    const Sint64 texture_array_size = SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_TEXTURE_ARRAY_SIZE_NUMBER, 0);
+    if (texture_array_size < 0 || texture_array_size > MAX_COMPUTE_TEXTURE_ARRAY_SIZE) {
+        SDL_SetError("Compute pipeline texture array size must be between 0 and MAX_COMPUTE_TEXTURE_ARRAY_SIZE");
+        return NULL;
+    }
+    if (texture_array_size > 0 && device->BindComputeTextureArray == NULL) {
         SDL_Unsupported();
         return NULL;
     }
@@ -2845,6 +2861,7 @@ void SDL_EndGPUComputePass(
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_write_storage_texture_bound);
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_write_storage_buffer_bound);
         SDL_zeroa(commandBufferCommonHeader->compute_pass.acceleration_structure_bound);
+        commandBufferCommonHeader->compute_pass.num_array_textures_bound = 0;
     }
 }
 
@@ -4101,6 +4118,49 @@ void SDL_BindGPUComputeAccelerationStructures(
         first_slot,
         acceleration_structures,
         num_bindings);
+}
+
+void SDL_BindGPUComputeTextureArray(
+    SDL_GPUComputePass *compute_pass,
+    SDL_GPUTexture *const *textures,
+    Uint32 num_textures)
+{
+    CHECK_PARAM(compute_pass == NULL) {
+        SDL_InvalidParamError("compute_pass");
+        return;
+    }
+    CHECK_PARAM(textures == NULL) {
+        SDL_InvalidParamError("textures");
+        return;
+    }
+    CHECK_PARAM(num_textures == 0 || num_textures > MAX_COMPUTE_TEXTURE_ARRAY_SIZE) {
+        SDL_SetError("num_textures must be between 1 and MAX_COMPUTE_TEXTURE_ARRAY_SIZE");
+        return;
+    }
+
+    if (COMPUTEPASS_DEVICE->BindComputeTextureArray == NULL) {
+        SDL_Unsupported();
+        return;
+    }
+
+    if (COMPUTEPASS_DEVICE->debug_mode) {
+        CHECK_COMPUTEPASS
+
+        for (Uint32 i = 0; i < num_textures; i += 1) {
+            const TextureCommonHeader *header = (const TextureCommonHeader *)textures[i];
+            if (header == NULL || !(header->info.usage & SDL_GPU_TEXTUREUSAGE_SAMPLER)) {
+                SDL_assert_release(!"Every texture of a compute texture array must be created with SDL_GPU_TEXTUREUSAGE_SAMPLER!");
+                return;
+            }
+        }
+
+        ((ComputePass *)compute_pass)->num_array_textures_bound = num_textures;
+    }
+
+    COMPUTEPASS_DEVICE->BindComputeTextureArray(
+        COMPUTEPASS_COMMAND_BUFFER,
+        textures,
+        num_textures);
 }
 
 Uint32 SDL_CalculateGPUTextureFormatSize(

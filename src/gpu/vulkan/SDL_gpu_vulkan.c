@@ -9844,6 +9844,8 @@ static void VULKAN_BuildAccelerationStructures(
     VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
 
+    VULKAN_INTERNAL_BeginPassTimestamps(vulkanCommandBuffer);
+
     // Structures are built in place: earlier traces finish first
     VULKAN_INTERNAL_AccelerationStructureBarrier(
         renderer,
@@ -9863,6 +9865,8 @@ static void VULKAN_BuildAccelerationStructures(
         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
         VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+    VULKAN_INTERNAL_EndPassTimestamps(vulkanCommandBuffer);
 }
 
 static void VULKAN_BindComputeAccelerationStructures(

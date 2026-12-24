@@ -4045,7 +4045,18 @@ static void METAL_BuildAccelerationStructures(
         MetalRenderer *renderer = metalCommandBuffer->renderer;
         // Every buffer and structure here is hazard tracked, so an encoder waits for the ones it
         // reads from; the builds inside one are unordered.
-        id<MTLAccelerationStructureCommandEncoder> encoder = [metalCommandBuffer->handle accelerationStructureCommandEncoder];
+        id<MTLAccelerationStructureCommandEncoder> encoder = nil;
+        MetalTimestampWrite timestampWrite;
+        if (METAL_INTERNAL_TakePendingTimestampWrite(metalCommandBuffer, &timestampWrite)) {
+            MTLAccelerationStructurePassDescriptor *passDescriptor = [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+            passDescriptor.sampleBufferAttachments[0].sampleBuffer = timestampWrite.pool->handle;
+            passDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex = timestampWrite.beginIndex;
+            passDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex = timestampWrite.endIndex;
+            encoder = [metalCommandBuffer->handle accelerationStructureCommandEncoderWithDescriptor:passDescriptor];
+        }
+        if (encoder == nil) {
+            encoder = [metalCommandBuffer->handle accelerationStructureCommandEncoder];
+        }
 
         for (Uint32 i = 0; i < numBuilds; i += 1) {
             const SDL_GPUAccelerationStructureBuildInfo *info = &buildInfos[i];

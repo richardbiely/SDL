@@ -603,7 +603,8 @@ typedef struct SDL_GPUFence SDL_GPUFence;
 /**
  * An opaque handle representing a pool of GPU timestamp queries.
  *
- * Used to measure how long render, compute and copy passes take on the GPU.
+ * Used to measure how long render, compute and copy passes and acceleration
+ * structure builds take on the GPU.
  * This is a CityZens extension of SDL GPU; it is not part of upstream SDL.
  *
  * \sa SDL_CreateGPUTimestampQueryPool
@@ -4857,12 +4858,14 @@ extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPUTimestampQueryPool(
     SDL_GPUTimestampQueryPool *pool);
 
 /**
- * Times the next render, compute or copy pass begun on a command buffer.
+ * Times the next render, compute or copy pass begun on a command buffer, or
+ * the next acceleration structure builds recorded on it.
  *
- * The next SDL_BeginGPURenderPass(), SDL_BeginGPUComputePass() or
- * SDL_BeginGPUCopyPass() call on the command buffer writes a timestamp when
- * the pass starts executing to `begin_index` and one when it finishes to
- * `end_index`. Both timestamps read as 0 until the GPU has written them.
+ * The next SDL_BeginGPURenderPass(), SDL_BeginGPUComputePass(),
+ * SDL_BeginGPUCopyPass() or SDL_BuildGPUAccelerationStructures() call on the
+ * command buffer writes a timestamp when the pass or its builds start
+ * executing to `begin_index` and one when they finish to `end_index`. Both
+ * timestamps read as 0 until the GPU has written them.
  *
  * Must not be called during a pass. Do not reuse an index that a submitted
  * command buffer may still write.

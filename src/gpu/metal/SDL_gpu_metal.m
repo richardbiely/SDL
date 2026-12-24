@@ -3213,12 +3213,15 @@ static void METAL_INTERNAL_BindComputeResources(
 
     if (commandBuffer->needComputeTextureArrayBind) {
         if (computePipeline->header.textureArraySize > 0) {
+            const NSUInteger index = computePipeline->header.numUniformBuffers +
+                                     computePipeline->header.numReadonlyStorageBuffers +
+                                     computePipeline->header.numReadWriteStorageBuffers +
+                                     computePipeline->header.numAccelerationStructures;
+            [commandBuffer->computeEncoder setBuffer:commandBuffer->computeTextureArray offset:0 atIndex:index];
+            // Its declaration for textures of layers, after the storage buffer array: MSL gives each a slot
             [commandBuffer->computeEncoder setBuffer:commandBuffer->computeTextureArray
                                               offset:0
-                                             atIndex:computePipeline->header.numUniformBuffers +
-                                                     computePipeline->header.numReadonlyStorageBuffers +
-                                                     computePipeline->header.numReadWriteStorageBuffers +
-                                                     computePipeline->header.numAccelerationStructures];
+                                             atIndex:index + 1 + (computePipeline->header.storageBufferArraySize > 0 ? 1 : 0)];
         }
         commandBuffer->needComputeTextureArrayBind = false;
     }

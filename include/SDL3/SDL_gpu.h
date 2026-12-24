@@ -5097,6 +5097,11 @@ extern SDL_DECLSPEC void SDLCALL SDL_BindGPUComputeAccelerationStructures(
  * with the samplers of its ordinary bindings. The array may be shorter than
  * the size the pipeline was created for; the shader must not read past it.
  *
+ * It may hold textures of layers among the others: the shader declares the same
+ * array once more for them (`[[vk::binding(0, 3)]] Texture2DArray<float4>
+ * LayeredTextures[] : register(t0, space5)`), and reads each texture through the
+ * declaration of its own type.
+ *
  * Like every other binding, this takes the textures as they are now: one that
  * is cycled later is seen once the array is bound again.
  *
@@ -5106,7 +5111,7 @@ extern SDL_DECLSPEC void SDLCALL SDL_BindGPUComputeAccelerationStructures(
  * extension of SDL GPU.
  *
  * \param compute_pass a compute pass handle.
- * \param textures an array of textures, each of the type the shader declares
+ * \param textures an array of textures, each of a type the shader declares
  *                 and created with SDL_GPU_TEXTUREUSAGE_SAMPLER.
  * \param num_textures the number of textures in the array.
  */

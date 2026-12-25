@@ -2812,10 +2812,10 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * `SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN`: true when compute shaders may
  * trace rays (SDL_CreateGPUAccelerationStructure): the device was created with
  * SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAY_QUERIES_BOOLEAN and its GPU and
- * driver have ray queries. The Metal and Vulkan backends can set it. Such a
- * device also binds arrays of textures (SDL_BindGPUComputeTextureArray) and of
- * storage buffers (SDL_BindGPUComputeStorageBufferArray), because what a ray
- * hits decides which of them its shader reads.
+ * driver have ray queries. The Metal, Vulkan and D3D12 backends can set it.
+ * Such a device also binds arrays of textures (SDL_BindGPUComputeTextureArray)
+ * and of storage buffers (SDL_BindGPUComputeStorageBufferArray), because what a
+ * ray hits decides which of them its shader reads.
  */
 extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUDevice *device);
 

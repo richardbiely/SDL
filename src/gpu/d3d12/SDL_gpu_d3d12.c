@@ -122,6 +122,9 @@
 #define VIEW_GPU_DESCRIPTOR_COUNT             65536
 #define SAMPLER_GPU_DESCRIPTOR_COUNT          2048
 #define STAGING_HEAP_DESCRIPTOR_COUNT         1024
+// What the backend's own buffers hold, beside the public SDL_GPUBufferUsageFlags
+#define D3D12_BUFFERUSAGE_ACCELERATION_STRUCTURE         (1u << 30)
+#define D3D12_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH (1u << 31)
 
 #define SDL_GPU_SHADERSTAGE_COMPUTE (SDL_GPUShaderStage)2
 
@@ -163,12 +166,14 @@ static const IID D3D_IID_IDXGIInfoQueue = { 0xd67441c7, 0x672a, 0x476f, { 0x9e, 
 static const GUID D3D_IID_DXGI_DEBUG_ALL = { 0xe48ae283, 0xda80, 0x490b, { 0x87, 0xe6, 0x43, 0xe9, 0xa9, 0xcf, 0xda, 0x08 } };
 
 static const IID D3D_IID_ID3D12Device = { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
+static const IID D3D_IID_ID3D12Device5 = { 0x8b4f173b, 0x2fea, 0x4b80, { 0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d } };
 static const IID D3D_IID_ID3D12CommandQueue = { 0x0ec870a6, 0x5d7e, 0x4c22, { 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed } };
 static const IID D3D_IID_ID3D12DescriptorHeap = { 0x8efb471d, 0x616c, 0x4f49, { 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 } };
 static const IID D3D_IID_ID3D12Resource = { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
 static const IID D3D_IID_ID3D12CommandAllocator = { 0x6102dee4, 0xaf59, 0x4b09, { 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24 } };
 static const IID D3D_IID_ID3D12CommandList = { 0x7116d91c, 0xe7e4, 0x47ce, { 0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5 } };
 static const IID D3D_IID_ID3D12GraphicsCommandList = { 0x5b160d0f, 0xac1b, 0x4185, { 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 } };
+static const IID D3D_IID_ID3D12GraphicsCommandList4 = { 0x8754318e, 0xd3a9, 0x4541, { 0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48, 0x74 } };
 static const IID D3D_IID_ID3D12Fence = { 0x0a753dcf, 0xc4d8, 0x4b91, { 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76 } };
 static const IID D3D_IID_ID3D12RootSignature = { 0xc54a6b66, 0x72df, 0x4ee8, { 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 } };
 static const IID D3D_IID_ID3D12CommandSignature = { 0xc36a797c, 0xec80, 0x4f0a, { 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1 } };
@@ -729,6 +734,7 @@ typedef struct D3D12ComputePipeline D3D12ComputePipeline;
 typedef struct D3D12Buffer D3D12Buffer;
 typedef struct D3D12BufferContainer D3D12BufferContainer;
 typedef struct D3D12UniformBuffer D3D12UniformBuffer;
+typedef struct D3D12AccelerationStructure D3D12AccelerationStructure;
 typedef struct D3D12DescriptorHeap D3D12DescriptorHeap;
 typedef struct D3D12StagingDescriptor D3D12StagingDescriptor;
 typedef struct D3D12TextureDownload D3D12TextureDownload;
@@ -901,6 +907,7 @@ struct D3D12Renderer
     BOOL supportsTearing;
     SDL_SharedObject *d3d12_dll;
     ID3D12Device *device;
+    ID3D12Device5 *rayQueryDevice; // the same device, or NULL when it does not trace ray queries
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE pD3D12SerializeRootSignature;
     char *semantic;
     SDL_iconv_t iconv;
@@ -1067,6 +1074,9 @@ struct D3D12CommandBuffer
     bool needComputeReadOnlyStorageTextureBind;
     bool needComputeReadOnlyStorageBufferBind;
     bool needComputeUniformBufferBind[MAX_UNIFORM_BUFFERS_PER_STAGE];
+    bool needComputeAccelerationStructureBind;
+    bool needComputeTextureArrayBind;
+    bool needComputeStorageBufferArrayBind;
 
     D3D12Buffer *vertexBuffers[MAX_VERTEX_BUFFERS];
     Uint32 vertexBufferOffsets[MAX_VERTEX_BUFFERS];
@@ -1105,6 +1115,16 @@ struct D3D12CommandBuffer
     Uint32 computeReadWriteStorageBufferCount;
 
     D3D12UniformBuffer *computeUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
+
+    D3D12_GPU_VIRTUAL_ADDRESS computeAccelerationStructures[MAX_COMPUTE_ACCELERATION_STRUCTURES];
+
+    D3D12_CPU_DESCRIPTOR_HANDLE *computeTextureArray;
+    Uint32 computeTextureArrayCount;
+    Uint32 computeTextureArrayCapacity;
+
+    D3D12_CPU_DESCRIPTOR_HANDLE *computeStorageBufferArray;
+    Uint32 computeStorageBufferArrayCount;
+    Uint32 computeStorageBufferArrayCapacity;
 
     // Resource tracking
     D3D12Texture **usedTextures;
@@ -1194,6 +1214,9 @@ typedef struct D3D12ComputeRootSignature
     Sint32 readWriteStorageTextureRootIndex;
     Sint32 readWriteStorageBufferRootIndex;
     Sint32 uniformBufferRootIndex[MAX_UNIFORM_BUFFERS_PER_STAGE];
+    Sint32 accelerationStructureRootIndex[MAX_COMPUTE_ACCELERATION_STRUCTURES];
+    Sint32 textureArrayRootIndex;
+    Sint32 storageBufferArrayRootIndex;
 } D3D12ComputeRootSignature;
 
 struct D3D12ComputePipeline
@@ -1232,6 +1255,7 @@ struct D3D12Buffer
     Uint8 *mapPointer; // NULL except for upload buffers and fast uniform buffers
     SDL_AtomicInt referenceCount;
     bool transitioned; // used for initial resource barrier
+    D3D12AccelerationStructure *accelerationStructure; // the one it stores, freed with it
 };
 
 struct D3D12BufferContainer
@@ -1249,6 +1273,26 @@ struct D3D12BufferContainer
     D3D12_RESOURCE_DESC bufferDesc;
 
     char *debugName;
+};
+
+struct D3D12AccelerationStructure
+{
+    AccelerationStructureCommonHeader header;
+
+    Uint32 scratchSize;
+
+    // What the structure is stored in. Its reference count and its deferred destruction are the
+    // structure's own.
+    D3D12Buffer *storage;
+    // Kept between the builds of a structure that is built again and again
+    D3D12BufferContainer *scratch;
+
+    // Top level: the instances, written on the CPU by each build
+    D3D12BufferContainer *instances;
+    // Top level: storage of the bottom level structures its last build placed, a reference on each
+    D3D12Buffer **bottomLevels;
+    Uint32 bottomLevelCount;
+    Uint32 bottomLevelCapacity;
 };
 
 struct D3D12UniformBuffer
@@ -1384,6 +1428,16 @@ static void D3D12_INTERNAL_DestroyBuffer(
     if (buffer->handle) {
         ID3D12Resource_Release(buffer->handle);
     }
+
+    D3D12AccelerationStructure *structure = buffer->accelerationStructure;
+    if (structure != NULL) {
+        for (Uint32 i = 0; i < structure->bottomLevelCount; i += 1) {
+            (void)SDL_AtomicDecRef(&structure->bottomLevels[i]->referenceCount);
+        }
+        SDL_free(structure->bottomLevels);
+        SDL_free(structure);
+    }
+
     SDL_free(buffer);
 }
 
@@ -1644,6 +1698,8 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     SDL_free(commandBuffer->usedUniformBuffers);
     SDL_free(commandBuffer->textureDownloads);
     SDL_free(commandBuffer->timestampWrites);
+    SDL_free(commandBuffer->computeTextureArray);
+    SDL_free(commandBuffer->computeStorageBufferArray);
     SDL_free(commandBuffer);
 }
 
@@ -1745,6 +1801,10 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
     if (renderer->debugInfoQueue) {
         ID3D12InfoQueue_Release(renderer->debugInfoQueue);
         renderer->debugInfoQueue = NULL;
+    }
+    if (renderer->rayQueryDevice) {
+        ID3D12Device5_Release(renderer->rayQueryDevice);
+        renderer->rayQueryDevice = NULL;
     }
     if (renderer->device) {
         ID3D12Device_Release(renderer->device);
@@ -2019,7 +2079,8 @@ static D3D12_RESOURCE_STATES D3D12_INTERNAL_DefaultBufferResourceState(
     if (buffer->container->usage & SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ) {
         states |= D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
     }
-    if (buffer->container->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ) {
+    // Acceleration structure builds read their input as compute shaders read a buffer.
+    if (buffer->container->usage & (SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_INPUT)) {
         states |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     }
 
@@ -2807,7 +2868,10 @@ static bool D3D12_INTERNAL_CreateShaderBytecode(
 
 static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
     D3D12Renderer *renderer,
-    const SDL_GPUComputePipelineCreateInfo *createInfo)
+    const SDL_GPUComputePipelineCreateInfo *createInfo,
+    Uint32 numAccelerationStructures,
+    Uint32 textureArraySize,
+    Uint32 storageBufferArraySize)
 {
     // FIXME: I think the max can be smaller...
     D3D12_ROOT_PARAMETER rootParameters[MAX_ROOT_SIGNATURE_PARAMETERS];
@@ -2833,8 +2897,14 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
     d3d12ComputeRootSignature->readWriteStorageTextureRootIndex = -1;
     d3d12ComputeRootSignature->readWriteStorageBufferRootIndex = -1;
 
+    d3d12ComputeRootSignature->textureArrayRootIndex = -1;
+    d3d12ComputeRootSignature->storageBufferArrayRootIndex = -1;
+
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         d3d12ComputeRootSignature->uniformBufferRootIndex[i] = -1;
+    }
+    for (Uint32 i = 0; i < MAX_COMPUTE_ACCELERATION_STRUCTURES; i += 1) {
+        d3d12ComputeRootSignature->accelerationStructureRootIndex[i] = -1;
     }
 
     if (createInfo->num_samplers) {
@@ -2953,6 +3023,56 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
         parameterCount += 1;
     }
 
+    for (Uint32 i = 0; i < numAccelerationStructures; i += 1) {
+        rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        rootParameter.Descriptor.ShaderRegister = createInfo->num_samplers + createInfo->num_readonly_storage_textures + createInfo->num_readonly_storage_buffers + i;
+        rootParameter.Descriptor.RegisterSpace = 0;
+        rootParameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL; // ALL is used for compute
+        rootParameters[parameterCount] = rootParameter;
+        d3d12ComputeRootSignature->accelerationStructureRootIndex[i] = parameterCount;
+        parameterCount += 1;
+    }
+
+    if (textureArraySize > 0) {
+        // Shaders declare the array in space 3, and once more in space 5 for its textures of layers.
+        // Both read the same descriptors.
+        for (Uint32 i = 0; i < 2; i += 1) {
+            descriptorRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            descriptorRange.NumDescriptors = textureArraySize;
+            descriptorRange.BaseShaderRegister = 0;
+            descriptorRange.RegisterSpace = i == 0 ? 3 : 5;
+            descriptorRange.OffsetInDescriptorsFromTableStart = 0;
+            descriptorRanges[rangeCount + i] = descriptorRange;
+        }
+
+        rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rootParameter.DescriptorTable.NumDescriptorRanges = 2;
+        rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+        rootParameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL; // ALL is used for compute
+        rootParameters[parameterCount] = rootParameter;
+        d3d12ComputeRootSignature->textureArrayRootIndex = parameterCount;
+        rangeCount += 2;
+        parameterCount += 1;
+    }
+
+    if (storageBufferArraySize > 0) {
+        descriptorRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        descriptorRange.NumDescriptors = storageBufferArraySize;
+        descriptorRange.BaseShaderRegister = 0;
+        descriptorRange.RegisterSpace = 4;
+        descriptorRange.OffsetInDescriptorsFromTableStart = 0;
+        descriptorRanges[rangeCount] = descriptorRange;
+
+        rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+        rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+        rootParameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL; // ALL is used for compute
+        rootParameters[parameterCount] = rootParameter;
+        d3d12ComputeRootSignature->storageBufferArrayRootIndex = parameterCount;
+        rangeCount += 1;
+        parameterCount += 1;
+    }
+
     D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc;
     rootSignatureDesc.NumParameters = parameterCount;
     rootSignatureDesc.pParameters = rootParameters;
@@ -3017,9 +3137,16 @@ static SDL_GPUComputePipeline *D3D12_CreateComputePipeline(
         return NULL;
     }
 
+    const Uint32 numAccelerationStructures = (Uint32)SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NUM_ACCELERATION_STRUCTURES_NUMBER, 0);
+    const Uint32 textureArraySize = (Uint32)SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_TEXTURE_ARRAY_SIZE_NUMBER, 0);
+    const Uint32 storageBufferArraySize = (Uint32)SDL_GetNumberProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_STORAGE_BUFFER_ARRAY_SIZE_NUMBER, 0);
+
     D3D12ComputeRootSignature *rootSignature = D3D12_INTERNAL_CreateComputeRootSignature(
         renderer,
-        createinfo);
+        createinfo,
+        numAccelerationStructures,
+        textureArraySize,
+        storageBufferArraySize);
 
     if (rootSignature == NULL) {
         SET_STRING_ERROR_AND_RETURN("Could not create root signature!", NULL);
@@ -3061,6 +3188,9 @@ static SDL_GPUComputePipeline *D3D12_CreateComputePipeline(
     computePipeline->header.numReadWriteStorageTextures = createinfo->num_readwrite_storage_textures;
     computePipeline->header.numReadWriteStorageBuffers = createinfo->num_readwrite_storage_buffers;
     computePipeline->header.numUniformBuffers = createinfo->num_uniform_buffers;
+    computePipeline->header.numAccelerationStructures = numAccelerationStructures;
+    computePipeline->header.textureArraySize = textureArraySize;
+    computePipeline->header.storageBufferArraySize = storageBufferArraySize;
     SDL_SetAtomicInt(&computePipeline->referenceCount, 0);
 
     if (renderer->debug_mode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING)) {
@@ -3841,8 +3971,12 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
         return NULL;
     }
 
-    if (usageFlags & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE) {
+    if (usageFlags & (SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | D3D12_BUFFERUSAGE_ACCELERATION_STRUCTURE | D3D12_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH)) {
         resourceFlags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
+    if (usageFlags & D3D12_BUFFERUSAGE_ACCELERATION_STRUCTURE) {
+        // The one state such memory is ever in
+        initialState = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     }
 #if (defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
     if (usageFlags & SDL_GPU_BUFFERUSAGE_INDIRECT) {
@@ -3986,7 +4120,7 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
     }
 
     buffer->virtualAddress = 0;
-    if (type == D3D12_BUFFER_TYPE_GPU || type == D3D12_BUFFER_TYPE_UNIFORM) {
+    if (type != D3D12_BUFFER_TYPE_DOWNLOAD) {
         buffer->virtualAddress = ID3D12Resource_GetGPUVirtualAddress(buffer->handle);
     }
 
@@ -5889,7 +6023,10 @@ static Uint32 D3D12_INTERNAL_ComputeViewDescriptorCount(
            commandBuffer->computeReadWriteStorageBufferCount +
            pipeline->header.numSamplers +
            pipeline->header.numReadonlyStorageTextures +
-           pipeline->header.numReadonlyStorageBuffers;
+           pipeline->header.numReadonlyStorageBuffers +
+           // Their tables span the whole arrays, however few of the descriptors are written.
+           pipeline->header.textureArraySize +
+           pipeline->header.storageBufferArraySize;
 }
 
 static void D3D12_BindComputePipeline(
@@ -5912,6 +6049,9 @@ static void D3D12_BindComputePipeline(
     d3d12CommandBuffer->needComputeSamplerBind = true;
     d3d12CommandBuffer->needComputeReadOnlyStorageTextureBind = true;
     d3d12CommandBuffer->needComputeReadOnlyStorageBufferBind = true;
+    d3d12CommandBuffer->needComputeAccelerationStructureBind = true;
+    d3d12CommandBuffer->needComputeTextureArrayBind = true;
+    d3d12CommandBuffer->needComputeStorageBufferArrayBind = true;
 
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         d3d12CommandBuffer->needComputeUniformBufferBind[i] = true;
@@ -6071,6 +6211,8 @@ static void D3D12_INTERNAL_BindComputeResources(
         commandBuffer->needComputeSamplerBind = true;
         commandBuffer->needComputeReadOnlyStorageTextureBind = true;
         commandBuffer->needComputeReadOnlyStorageBufferBind = true;
+        commandBuffer->needComputeTextureArrayBind = true;
+        commandBuffer->needComputeStorageBufferArrayBind = true;
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
@@ -6153,6 +6295,52 @@ static void D3D12_INTERNAL_BindComputeResources(
                 gpuDescriptorHandle);
         }
         commandBuffer->needComputeReadOnlyStorageBufferBind = false;
+    }
+
+    if (commandBuffer->needComputeAccelerationStructureBind) {
+        for (Uint32 i = 0; i < computePipeline->header.numAccelerationStructures; i += 1) {
+            ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(
+                commandBuffer->graphicsCommandList,
+                computePipeline->rootSignature->accelerationStructureRootIndex[i],
+                commandBuffer->computeAccelerationStructures[i]);
+        }
+        commandBuffer->needComputeAccelerationStructureBind = false;
+    }
+
+    if (commandBuffer->needComputeTextureArrayBind) {
+        if (computePipeline->header.textureArraySize > 0) {
+            // Fewer textures may be bound than the array holds, and never more are written.
+            D3D12_INTERNAL_WriteGPUDescriptors(
+                commandBuffer,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                commandBuffer->computeTextureArray,
+                SDL_min(commandBuffer->computeTextureArrayCount, computePipeline->header.textureArraySize),
+                &gpuDescriptorHandle);
+
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
+                commandBuffer->graphicsCommandList,
+                computePipeline->rootSignature->textureArrayRootIndex,
+                gpuDescriptorHandle);
+        }
+        commandBuffer->needComputeTextureArrayBind = false;
+    }
+
+    if (commandBuffer->needComputeStorageBufferArrayBind) {
+        if (computePipeline->header.storageBufferArraySize > 0) {
+            // As with the textures, fewer may be bound.
+            D3D12_INTERNAL_WriteGPUDescriptors(
+                commandBuffer,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                commandBuffer->computeStorageBufferArray,
+                SDL_min(commandBuffer->computeStorageBufferArrayCount, computePipeline->header.storageBufferArraySize),
+                &gpuDescriptorHandle);
+
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
+                commandBuffer->graphicsCommandList,
+                computePipeline->rootSignature->storageBufferArrayRootIndex,
+                gpuDescriptorHandle);
+        }
+        commandBuffer->needComputeStorageBufferArrayBind = false;
     }
 
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
@@ -6262,9 +6450,398 @@ static void D3D12_EndComputePass(
     SDL_zeroa(d3d12CommandBuffer->computeReadWriteStorageTextureDescriptorHandles);
     SDL_zeroa(d3d12CommandBuffer->computeReadWriteStorageBufferDescriptorHandles);
 
+    SDL_zeroa(d3d12CommandBuffer->computeAccelerationStructures);
+    d3d12CommandBuffer->computeTextureArrayCount = 0;
+    d3d12CommandBuffer->computeStorageBufferArrayCount = 0;
+
     d3d12CommandBuffer->currentComputePipeline = NULL;
 
     D3D12_INTERNAL_EndPassTimestamps(d3d12CommandBuffer);
+}
+
+// Acceleration Structures
+
+// Describes triangles to a build, or without their buffers to a size query
+static void D3D12_INTERNAL_DescribeTriangles(
+    const SDL_GPUAccelerationStructureGeometry *geometry,
+    bool forBuild,
+    D3D12_RAYTRACING_GEOMETRY_DESC *description)
+{
+    D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC *triangles = &description->Triangles;
+
+    SDL_zerop(description);
+    description->Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    description->Flags = geometry->opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+    triangles->VertexFormat = SDLToD3D12_VertexFormat[geometry->vertex_format];
+    triangles->VertexBuffer.StrideInBytes = geometry->vertex_stride;
+    if (geometry->indexed) {
+        triangles->VertexCount = geometry->num_vertices;
+        triangles->IndexFormat = geometry->index_element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+        triangles->IndexCount = geometry->num_triangles * 3;
+        // A size query reads no address, but none would mean triangles without indices.
+        triangles->IndexBuffer = sizeof(Uint32);
+    } else {
+        // Here the vertices alone say how many triangles there are.
+        triangles->VertexCount = geometry->num_triangles * 3;
+        triangles->IndexFormat = DXGI_FORMAT_UNKNOWN;
+    }
+    if (forBuild) {
+        triangles->VertexBuffer.StartAddress = ((D3D12BufferContainer *)geometry->vertex_buffer)->activeBuffer->virtualAddress + geometry->vertex_offset;
+        if (geometry->indexed) {
+            triangles->IndexBuffer = ((D3D12BufferContainer *)geometry->index_buffer)->activeBuffer->virtualAddress + geometry->index_offset;
+        }
+    }
+}
+
+// Describes all of a build but what it reads: the instances or geometries
+static void D3D12_INTERNAL_DescribeBuild(
+    const AccelerationStructureCommonHeader *header,
+    Uint32 numDescriptions,
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *inputs)
+{
+    SDL_zerop(inputs);
+    inputs->Type = header->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    inputs->Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+    if (header->allow_update) {
+        inputs->Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    }
+    inputs->NumDescs = numDescriptions;
+    inputs->DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+}
+
+static void D3D12_ReleaseAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    SDL_GPUAccelerationStructure *accelerationStructure)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    D3D12AccelerationStructure *structure = (D3D12AccelerationStructure *)accelerationStructure;
+
+    if (structure->scratch != NULL) {
+        D3D12_INTERNAL_ReleaseBufferContainer(renderer, structure->scratch);
+    }
+    if (structure->instances != NULL) {
+        D3D12_INTERNAL_ReleaseBufferContainer(renderer, structure->instances);
+    }
+    // The rest goes with its storage
+    D3D12_INTERNAL_ReleaseBuffer(renderer, structure->storage);
+}
+
+static SDL_GPUAccelerationStructure *D3D12_CreateAccelerationStructure(
+    SDL_GPURenderer *driverData,
+    const SDL_GPUAccelerationStructureCreateInfo *createinfo)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    const bool isTopLevel = createinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL;
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes;
+
+    D3D12AccelerationStructure *structure = (D3D12AccelerationStructure *)SDL_calloc(1, sizeof(D3D12AccelerationStructure));
+    if (structure == NULL) {
+        return NULL;
+    }
+    structure->header.type = createinfo->type;
+    structure->header.allow_update = createinfo->allow_update;
+
+    D3D12_RAYTRACING_GEOMETRY_DESC *geometries = NULL;
+    if (isTopLevel) {
+        structure->header.max_instances = createinfo->max_instances;
+    } else {
+        structure->header.num_geometries = createinfo->num_geometries;
+        geometries = (D3D12_RAYTRACING_GEOMETRY_DESC *)SDL_calloc(createinfo->num_geometries, sizeof(D3D12_RAYTRACING_GEOMETRY_DESC));
+        if (geometries == NULL) {
+            SDL_free(structure);
+            return NULL;
+        }
+        for (Uint32 i = 0; i < createinfo->num_geometries; i += 1) {
+            D3D12_INTERNAL_DescribeTriangles(&createinfo->geometries[i], false, &geometries[i]);
+        }
+    }
+
+    D3D12_INTERNAL_DescribeBuild(&structure->header, isTopLevel ? createinfo->max_instances : createinfo->num_geometries, &inputs);
+    if (!isTopLevel) {
+        inputs.pGeometryDescs = geometries;
+    }
+    SDL_zero(sizes);
+    ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(renderer->rayQueryDevice, &inputs, &sizes);
+    SDL_free(geometries);
+
+    const Uint64 scratchSize = createinfo->allow_update ? SDL_max(sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes) : sizes.ScratchDataSizeInBytes;
+    if (sizes.ResultDataMaxSizeInBytes == 0 || sizes.ResultDataMaxSizeInBytes > SDL_MAX_UINT32 || scratchSize > SDL_MAX_UINT32) {
+        SDL_free(structure);
+        SET_STRING_ERROR_AND_RETURN("The device cannot build such an acceleration structure!", NULL);
+    }
+    structure->scratchSize = (Uint32)scratchSize;
+
+    if (isTopLevel) {
+        structure->instances = D3D12_INTERNAL_CreateBufferContainer(
+            renderer,
+            SDL_GPU_BUFFERUSAGE_ACCELERATION_STRUCTURE_INPUT,
+            createinfo->max_instances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC),
+            D3D12_BUFFER_TYPE_UPLOAD,
+            NULL);
+        if (structure->instances == NULL) {
+            SDL_free(structure);
+            return NULL;
+        }
+    }
+
+    structure->storage = D3D12_INTERNAL_CreateBuffer(
+        renderer,
+        D3D12_BUFFERUSAGE_ACCELERATION_STRUCTURE,
+        (Uint32)sizes.ResultDataMaxSizeInBytes,
+        D3D12_BUFFER_TYPE_GPU,
+        NULL);
+    if (structure->storage == NULL) {
+        if (structure->instances != NULL) {
+            D3D12_INTERNAL_ReleaseBufferContainer(renderer, structure->instances);
+        }
+        SDL_free(structure);
+        return NULL;
+    }
+    structure->storage->accelerationStructure = structure;
+
+    return (SDL_GPUAccelerationStructure *)structure;
+}
+
+// Keeps a bottom level structure for as long as the top level one may refer to it
+static void D3D12_INTERNAL_KeepBottomLevel(
+    D3D12AccelerationStructure *structure,
+    D3D12Buffer *storage)
+{
+    // Instances of one structure usually follow each other
+    if (structure->bottomLevelCount > 0 && structure->bottomLevels[structure->bottomLevelCount - 1] == storage) {
+        return;
+    }
+
+    EXPAND_ARRAY_IF_NEEDED(
+        structure->bottomLevels,
+        D3D12Buffer *,
+        structure->bottomLevelCount + 1,
+        structure->bottomLevelCapacity,
+        SDL_max(structure->bottomLevelCapacity * 2, 16));
+
+    structure->bottomLevels[structure->bottomLevelCount] = storage;
+    structure->bottomLevelCount += 1;
+    SDL_AtomicIncRef(&storage->referenceCount);
+}
+
+// Writes the instances a top level build reads and returns their address, or 0 without memory
+static D3D12_GPU_VIRTUAL_ADDRESS D3D12_INTERNAL_WriteInstances(
+    D3D12CommandBuffer *commandBuffer,
+    D3D12AccelerationStructure *structure,
+    const SDL_GPUAccelerationStructureInstance *instances,
+    Uint32 numInstances)
+{
+    // Builds still in flight read the instances they were recorded with
+    if (SDL_GetAtomicInt(&structure->instances->activeBuffer->referenceCount) > 0) {
+        D3D12_INTERNAL_CycleActiveBuffer(commandBuffer->renderer, structure->instances);
+    }
+    D3D12Buffer *buffer = structure->instances->activeBuffer;
+    if (SDL_GetAtomicInt(&buffer->referenceCount) > 0) {
+        return 0;
+    }
+    D3D12_INTERNAL_TrackBuffer(commandBuffer, buffer);
+
+    // Submissions so far trace what the last build placed, and this one's queue place comes after them
+    for (Uint32 i = 0; i < structure->bottomLevelCount; i += 1) {
+        D3D12_INTERNAL_TrackBuffer(commandBuffer, structure->bottomLevels[i]);
+        (void)SDL_AtomicDecRef(&structure->bottomLevels[i]->referenceCount);
+    }
+    structure->bottomLevelCount = 0;
+
+    D3D12_RAYTRACING_INSTANCE_DESC *descriptions = (D3D12_RAYTRACING_INSTANCE_DESC *)buffer->mapPointer;
+    for (Uint32 i = 0; i < numInstances; i += 1) {
+        const D3D12AccelerationStructure *bottomLevel = (const D3D12AccelerationStructure *)instances[i].bottom_level;
+        D3D12_RAYTRACING_INSTANCE_DESC description;
+        SDL_zero(description);
+        SDL_COMPILE_TIME_ASSERT(d3d12_instance_transform, sizeof(description.Transform) == sizeof(instances[i].transform));
+        SDL_memcpy(description.Transform, instances[i].transform, sizeof(description.Transform));
+        description.InstanceID = instances[i].instance_id;
+        description.InstanceMask = instances[i].mask;
+        description.AccelerationStructure = bottomLevel->storage->virtualAddress;
+        descriptions[i] = description;
+        D3D12_INTERNAL_KeepBottomLevel(structure, bottomLevel->storage);
+    }
+
+    return buffer->virtualAddress;
+}
+
+static void D3D12_INTERNAL_BuildAccelerationStructure(
+    D3D12CommandBuffer *commandBuffer,
+    ID3D12GraphicsCommandList4 *commandList,
+    const SDL_GPUAccelerationStructureBuildInfo *info)
+{
+    D3D12Renderer *renderer = commandBuffer->renderer;
+    D3D12AccelerationStructure *structure = (D3D12AccelerationStructure *)info->acceleration_structure;
+    const bool isTopLevel = structure->header.type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_TOP_LEVEL;
+    D3D12_RAYTRACING_GEOMETRY_DESC *geometries = NULL;
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build;
+
+    if (structure->scratch == NULL) {
+        structure->scratch = D3D12_INTERNAL_CreateBufferContainer(
+            renderer,
+            D3D12_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH,
+            structure->scratchSize,
+            D3D12_BUFFER_TYPE_GPU,
+            NULL);
+        if (structure->scratch == NULL) {
+            SDL_LogError(SDL_LOG_CATEGORY_GPU, "Could not create acceleration structure scratch buffer");
+            return;
+        }
+    }
+
+    SDL_zero(build);
+    D3D12_INTERNAL_DescribeBuild(&structure->header, isTopLevel ? info->num_instances : info->num_geometries, &build.Inputs);
+    bool ready;
+    if (isTopLevel) {
+        build.Inputs.InstanceDescs = D3D12_INTERNAL_WriteInstances(
+            commandBuffer,
+            structure,
+            info->instances,
+            info->num_instances);
+        ready = build.Inputs.InstanceDescs != 0;
+    } else {
+        geometries = (D3D12_RAYTRACING_GEOMETRY_DESC *)SDL_calloc(info->num_geometries, sizeof(D3D12_RAYTRACING_GEOMETRY_DESC));
+        ready = geometries != NULL;
+        for (Uint32 i = 0; ready && i < info->num_geometries; i += 1) {
+            D3D12_INTERNAL_DescribeTriangles(&info->geometries[i], true, &geometries[i]);
+            D3D12_INTERNAL_TrackBuffer(commandBuffer, ((D3D12BufferContainer *)info->geometries[i].vertex_buffer)->activeBuffer);
+            if (info->geometries[i].indexed) {
+                D3D12_INTERNAL_TrackBuffer(commandBuffer, ((D3D12BufferContainer *)info->geometries[i].index_buffer)->activeBuffer);
+            }
+        }
+        build.Inputs.pGeometryDescs = geometries;
+    }
+
+    if (ready) {
+        build.DestAccelerationStructureData = structure->storage->virtualAddress;
+        if (info->update) {
+            build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+            build.SourceAccelerationStructureData = structure->storage->virtualAddress;
+        }
+        build.ScratchAccelerationStructureData = structure->scratch->activeBuffer->virtualAddress;
+        ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(commandList, &build, 0, NULL);
+        D3D12_INTERNAL_TrackBuffer(commandBuffer, structure->storage);
+        D3D12_INTERNAL_TrackBuffer(commandBuffer, structure->scratch->activeBuffer);
+    } else {
+        SDL_LogError(SDL_LOG_CATEGORY_GPU, "Out of memory for the input of an acceleration structure build");
+    }
+
+    if (!isTopLevel && !structure->header.allow_update) {
+        // Built once: the scratch goes when the build is done
+        D3D12_INTERNAL_ReleaseBufferContainer(renderer, structure->scratch);
+        structure->scratch = NULL;
+    }
+    SDL_free(geometries);
+}
+
+// Accesses to acceleration structures and their scratch wait for each other as unordered ones do
+static void D3D12_INTERNAL_AccelerationStructureBarrier(D3D12CommandBuffer *commandBuffer)
+{
+    D3D12_RESOURCE_BARRIER barrier;
+    SDL_zero(barrier);
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.UAV.pResource = NULL; // all of them
+    ID3D12GraphicsCommandList_ResourceBarrier(commandBuffer->graphicsCommandList, 1, &barrier);
+}
+
+static void D3D12_BuildAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    const SDL_GPUAccelerationStructureBuildInfo *buildInfos,
+    Uint32 numBuilds)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    ID3D12GraphicsCommandList4 *commandList;
+    HRESULT res;
+
+    res = ID3D12GraphicsCommandList_QueryInterface(
+        d3d12CommandBuffer->graphicsCommandList,
+        D3D_GUID(D3D_IID_ID3D12GraphicsCommandList4),
+        (void **)&commandList);
+    if (FAILED(res)) {
+        D3D12_INTERNAL_SetError(d3d12CommandBuffer->renderer, "Could not get ID3D12GraphicsCommandList4", res);
+        return;
+    }
+
+    D3D12_INTERNAL_BeginPassTimestamps(d3d12CommandBuffer);
+
+    // Structures are built in place: earlier traces finish first
+    D3D12_INTERNAL_AccelerationStructureBarrier(d3d12CommandBuffer);
+
+    for (Uint32 i = 0; i < numBuilds; i += 1) {
+        D3D12_INTERNAL_BuildAccelerationStructure(d3d12CommandBuffer, commandList, &buildInfos[i]);
+    }
+
+    // Later builds and traces see the results
+    D3D12_INTERNAL_AccelerationStructureBarrier(d3d12CommandBuffer);
+
+    D3D12_INTERNAL_EndPassTimestamps(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList4_Release(commandList);
+}
+
+static void D3D12_BindComputeAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    Uint32 firstSlot,
+    SDL_GPUAccelerationStructure *const *accelerationStructures,
+    Uint32 numBindings)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+
+    for (Uint32 i = 0; i < numBindings; i += 1) {
+        const D3D12AccelerationStructure *structure = (const D3D12AccelerationStructure *)accelerationStructures[i];
+        // Its storage keeps the bottom level structures it places
+        D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, structure->storage);
+        d3d12CommandBuffer->computeAccelerationStructures[firstSlot + i] = structure->storage->virtualAddress;
+    }
+    d3d12CommandBuffer->needComputeAccelerationStructureBind = true;
+}
+
+static void D3D12_BindComputeTextureArray(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUTexture *const *textures,
+    Uint32 numTextures)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+
+    if (numTextures > d3d12CommandBuffer->computeTextureArrayCapacity) {
+        d3d12CommandBuffer->computeTextureArrayCapacity = numTextures;
+        d3d12CommandBuffer->computeTextureArray = (D3D12_CPU_DESCRIPTOR_HANDLE *)SDL_realloc(
+            d3d12CommandBuffer->computeTextureArray,
+            numTextures * sizeof(D3D12_CPU_DESCRIPTOR_HANDLE));
+    }
+    for (Uint32 i = 0; i < numTextures; i += 1) {
+        // Cycling replaces a container's active texture, so it is read anew here. A sampled texture
+        // rests in a state that compute shaders read, so none needs a barrier.
+        D3D12Texture *texture = ((D3D12TextureContainer *)textures[i])->activeTexture;
+        D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, texture);
+        d3d12CommandBuffer->computeTextureArray[i] = texture->srvHandle.cpuHandle;
+    }
+    d3d12CommandBuffer->computeTextureArrayCount = numTextures;
+    d3d12CommandBuffer->needComputeTextureArrayBind = true;
+}
+
+static void D3D12_BindComputeStorageBufferArray(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUBuffer *const *storageBuffers,
+    Uint32 numBuffers)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+
+    if (numBuffers > d3d12CommandBuffer->computeStorageBufferArrayCapacity) {
+        d3d12CommandBuffer->computeStorageBufferArrayCapacity = numBuffers;
+        d3d12CommandBuffer->computeStorageBufferArray = (D3D12_CPU_DESCRIPTOR_HANDLE *)SDL_realloc(
+            d3d12CommandBuffer->computeStorageBufferArray,
+            numBuffers * sizeof(D3D12_CPU_DESCRIPTOR_HANDLE));
+    }
+    for (Uint32 i = 0; i < numBuffers; i += 1) {
+        // A buffer's default state has every read its usage flags name, so none needs a barrier.
+        D3D12Buffer *buffer = ((D3D12BufferContainer *)storageBuffers[i])->activeBuffer;
+        D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, buffer);
+        d3d12CommandBuffer->computeStorageBufferArray[i] = buffer->srvDescriptor.cpuHandle;
+    }
+    d3d12CommandBuffer->computeStorageBufferArrayCount = numBuffers;
+    d3d12CommandBuffer->needComputeStorageBufferArrayBind = true;
 }
 
 // TransferBuffer Data
@@ -7920,7 +8497,9 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
     SDL_zeroa(commandBuffer->computeReadWriteStorageTextureSubresources);
     SDL_zeroa(commandBuffer->computeReadWriteStorageBuffers);
     SDL_zeroa(commandBuffer->computeUniformBuffers);
-
+    SDL_zeroa(commandBuffer->computeAccelerationStructures);
+    commandBuffer->computeTextureArrayCount = 0;
+    commandBuffer->computeStorageBufferArrayCount = 0;
 
     return (SDL_GPUCommandBuffer *)commandBuffer;
 }
@@ -8100,11 +8679,19 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
 
     for (Sint32 i = renderer->buffersToDestroyCount - 1; i >= 0; i -= 1) {
         if (SDL_GetAtomicInt(&renderer->buffersToDestroy[i]->referenceCount) == 0) {
+            const D3D12AccelerationStructure *structure = renderer->buffersToDestroy[i]->accelerationStructure;
+            const bool freesOthers = structure != NULL && structure->bottomLevelCount > 0;
+
             D3D12_INTERNAL_DestroyBuffer(
                 renderer->buffersToDestroy[i]);
 
             renderer->buffersToDestroy[i] = renderer->buffersToDestroy[renderer->buffersToDestroyCount - 1];
             renderer->buffersToDestroyCount -= 1;
+
+            if (freesOthers) {
+                // The bottom level structures it placed may be among those already passed
+                i = (Sint32)renderer->buffersToDestroyCount;
+            }
         }
     }
 
@@ -9358,6 +9945,29 @@ static void D3D12_INTERNAL_DrainInfoQueueMessages(D3D12Renderer *renderer)
 }
 #endif
 
+// Returns the interface of a device that traces ray queries, or NULL for any other
+static ID3D12Device5 *D3D12_INTERNAL_QueryRayQueryDevice(ID3D12Device *device)
+{
+    ID3D12Device5 *rayQueryDevice = NULL;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5;
+    D3D12_FEATURE_DATA_SHADER_MODEL shaderModel;
+    shaderModel.HighestShaderModel = D3D_SHADER_MODEL_6_5;
+
+    // Tier 1.1 is ray queries outside of ray tracing pipelines. From binding tier 2 on, the texture
+    // and storage buffer arrays may span more descriptors than are written.
+    if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))) &&
+        options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 &&
+        SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) &&
+        options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2 &&
+        SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) &&
+        shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_5 &&
+        FAILED(ID3D12Device_QueryInterface(device, D3D_GUID(D3D_IID_ID3D12Device5), (void **)&rayQueryDevice))) {
+        rayQueryDevice = NULL;
+    }
+    return rayQueryDevice;
+}
+
 static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
 {
     SDL_GPUDevice *result;
@@ -10018,12 +10628,25 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
         shaderFormats |= SDL_GPU_SHADERFORMAT_DXIL;
     }
 
+    if (SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAY_QUERIES_BOOLEAN, false)) {
+        renderer->rayQueryDevice = D3D12_INTERNAL_QueryRayQueryDevice(renderer->device);
+    }
+
     ASSIGN_DRIVER(D3D12)
     result->CreateTimestampQueryPool = D3D12_CreateTimestampQueryPool;
     result->ReleaseTimestampQueryPool = D3D12_ReleaseTimestampQueryPool;
     result->WritePassTimestamps = D3D12_WritePassTimestamps;
     result->GetTimestampQueryResults = D3D12_GetTimestampQueryResults;
     result->GetTimestampCalibration = D3D12_GetTimestampCalibration;
+    if (renderer->rayQueryDevice != NULL) {
+        result->CreateAccelerationStructure = D3D12_CreateAccelerationStructure;
+        result->ReleaseAccelerationStructure = D3D12_ReleaseAccelerationStructure;
+        result->BuildAccelerationStructures = D3D12_BuildAccelerationStructures;
+        result->BindComputeAccelerationStructures = D3D12_BindComputeAccelerationStructures;
+        result->BindComputeTextureArray = D3D12_BindComputeTextureArray;
+        result->BindComputeStorageBufferArray = D3D12_BindComputeStorageBufferArray;
+    }
+    SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN, renderer->rayQueryDevice != NULL);
     result->driverData = (SDL_GPURenderer *)renderer;
     result->shader_formats = shaderFormats;
     result->debug_mode = debugMode;

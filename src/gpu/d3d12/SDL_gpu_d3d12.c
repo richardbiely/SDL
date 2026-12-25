@@ -1110,22 +1110,27 @@ struct D3D12CommandBuffer
     D3D12Texture **usedTextures;
     Uint32 usedTextureCount;
     Uint32 usedTextureCapacity;
+    GPUResourceSet usedTextureSet;
 
     D3D12Buffer **usedBuffers;
     Uint32 usedBufferCount;
     Uint32 usedBufferCapacity;
+    GPUResourceSet usedBufferSet;
 
     D3D12Sampler **usedSamplers;
     Uint32 usedSamplerCount;
     Uint32 usedSamplerCapacity;
+    GPUResourceSet usedSamplerSet;
 
     D3D12GraphicsPipeline **usedGraphicsPipelines;
     Uint32 usedGraphicsPipelineCount;
     Uint32 usedGraphicsPipelineCapacity;
+    GPUResourceSet usedGraphicsPipelineSet;
 
     D3D12ComputePipeline **usedComputePipelines;
     Uint32 usedComputePipelineCount;
     Uint32 usedComputePipelineCapacity;
+    GPUResourceSet usedComputePipelineSet;
 
     // Used for texture pitch hack
     D3D12TextureDownload **textureDownloads;
@@ -1626,10 +1631,15 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     }
     SDL_free(commandBuffer->presentDatas);
     SDL_free(commandBuffer->usedTextures);
+    GPUResourceSet_Destroy(&commandBuffer->usedTextureSet);
     SDL_free(commandBuffer->usedBuffers);
+    GPUResourceSet_Destroy(&commandBuffer->usedBufferSet);
     SDL_free(commandBuffer->usedSamplers);
+    GPUResourceSet_Destroy(&commandBuffer->usedSamplerSet);
     SDL_free(commandBuffer->usedGraphicsPipelines);
+    GPUResourceSet_Destroy(&commandBuffer->usedGraphicsPipelineSet);
     SDL_free(commandBuffer->usedComputePipelines);
+    GPUResourceSet_Destroy(&commandBuffer->usedComputePipelineSet);
     SDL_free(commandBuffer->usedDescriptorHeaps);
     SDL_free(commandBuffer->usedUniformBuffers);
     SDL_free(commandBuffer->textureDownloads);
@@ -2069,23 +2079,19 @@ static void D3D12_INTERNAL_BufferTransitionToDefaultUsage(
 
 // Resource tracking
 
-#define TRACK_RESOURCE(resource, type, array, count, capacity) \
-    Uint32 i;                                                  \
-                                                               \
-    for (i = 0; i < commandBuffer->count; i += 1) {            \
-        if (commandBuffer->array[i] == resource) {             \
-            return;                                            \
-        }                                                      \
-    }                                                          \
-                                                               \
-    if (commandBuffer->count == commandBuffer->capacity) {     \
-        commandBuffer->capacity += 1;                          \
-        commandBuffer->array = (type *)SDL_realloc(            \
-            commandBuffer->array,                              \
-            commandBuffer->capacity * sizeof(type));           \
-    }                                                          \
-    commandBuffer->array[commandBuffer->count] = resource;     \
-    commandBuffer->count += 1;                                 \
+#define TRACK_RESOURCE(resource, type, array, count, capacity, set) \
+    if (GPUResourceSet_Insert(&commandBuffer->set, resource)) {     \
+        return;                                                     \
+    }                                                               \
+                                                                    \
+    if (commandBuffer->count == commandBuffer->capacity) {          \
+        commandBuffer->capacity += 1;                               \
+        commandBuffer->array = (type *)SDL_realloc(                 \
+            commandBuffer->array,                                   \
+            commandBuffer->capacity * sizeof(type));                \
+    }                                                               \
+    commandBuffer->array[commandBuffer->count] = resource;          \
+    commandBuffer->count += 1;                                      \
     SDL_AtomicIncRef(&resource->referenceCount);
 
 static void D3D12_INTERNAL_TrackTexture(
@@ -2097,7 +2103,8 @@ static void D3D12_INTERNAL_TrackTexture(
         D3D12Texture *,
         usedTextures,
         usedTextureCount,
-        usedTextureCapacity)
+        usedTextureCapacity,
+        usedTextureSet)
 }
 
 static void D3D12_INTERNAL_TrackBuffer(
@@ -2109,7 +2116,8 @@ static void D3D12_INTERNAL_TrackBuffer(
         D3D12Buffer *,
         usedBuffers,
         usedBufferCount,
-        usedBufferCapacity)
+        usedBufferCapacity,
+        usedBufferSet)
 }
 
 static void D3D12_INTERNAL_TrackSampler(
@@ -2121,7 +2129,8 @@ static void D3D12_INTERNAL_TrackSampler(
         D3D12Sampler *,
         usedSamplers,
         usedSamplerCount,
-        usedSamplerCapacity)
+        usedSamplerCapacity,
+        usedSamplerSet)
 }
 
 static void D3D12_INTERNAL_TrackGraphicsPipeline(
@@ -2133,7 +2142,8 @@ static void D3D12_INTERNAL_TrackGraphicsPipeline(
         D3D12GraphicsPipeline *,
         usedGraphicsPipelines,
         usedGraphicsPipelineCount,
-        usedGraphicsPipelineCapacity)
+        usedGraphicsPipelineCapacity,
+        usedGraphicsPipelineSet)
 }
 
 static void D3D12_INTERNAL_TrackComputePipeline(
@@ -2145,7 +2155,8 @@ static void D3D12_INTERNAL_TrackComputePipeline(
         D3D12ComputePipeline *,
         usedComputePipelines,
         usedComputePipelineCount,
-        usedComputePipelineCapacity)
+        usedComputePipelineCapacity,
+        usedComputePipelineSet)
 }
 
 #undef TRACK_RESOURCE
@@ -8261,26 +8272,31 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
         (void)SDL_AtomicDecRef(&commandBuffer->usedTextures[i]->referenceCount);
     }
     commandBuffer->usedTextureCount = 0;
+    GPUResourceSet_Clear(&commandBuffer->usedTextureSet);
 
     for (i = 0; i < commandBuffer->usedBufferCount; i += 1) {
         (void)SDL_AtomicDecRef(&commandBuffer->usedBuffers[i]->referenceCount);
     }
     commandBuffer->usedBufferCount = 0;
+    GPUResourceSet_Clear(&commandBuffer->usedBufferSet);
 
     for (i = 0; i < commandBuffer->usedSamplerCount; i += 1) {
         (void)SDL_AtomicDecRef(&commandBuffer->usedSamplers[i]->referenceCount);
     }
     commandBuffer->usedSamplerCount = 0;
+    GPUResourceSet_Clear(&commandBuffer->usedSamplerSet);
 
     for (i = 0; i < commandBuffer->usedGraphicsPipelineCount; i += 1) {
         (void)SDL_AtomicDecRef(&commandBuffer->usedGraphicsPipelines[i]->referenceCount);
     }
     commandBuffer->usedGraphicsPipelineCount = 0;
+    GPUResourceSet_Clear(&commandBuffer->usedGraphicsPipelineSet);
 
     for (i = 0; i < commandBuffer->usedComputePipelineCount; i += 1) {
         (void)SDL_AtomicDecRef(&commandBuffer->usedComputePipelines[i]->referenceCount);
     }
     commandBuffer->usedComputePipelineCount = 0;
+    GPUResourceSet_Clear(&commandBuffer->usedComputePipelineSet);
 
     // Reset presentation
     commandBuffer->presentDataCount = 0;

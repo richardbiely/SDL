@@ -8338,13 +8338,24 @@ static D3D12Fence *D3D12_INTERNAL_AcquireFence(
     return fence;
 }
 
+static HRESULT D3D12_INTERNAL_CreateCommandList(D3D12Renderer *renderer, D3D12CommandBuffer *commandBuffer)
+{
+    return ID3D12Device_CreateCommandList(
+        renderer->device,
+        0,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        commandBuffer->commandAllocator,
+        NULL,
+        D3D_GUID(D3D_IID_ID3D12GraphicsCommandList),
+        (void **)&commandBuffer->graphicsCommandList);
+}
+
 static bool D3D12_INTERNAL_AllocateCommandBuffer(
     D3D12Renderer *renderer)
 {
     D3D12CommandBuffer *commandBuffer;
     HRESULT res;
     ID3D12CommandAllocator *commandAllocator;
-    ID3D12GraphicsCommandList *commandList;
 
     commandBuffer = (D3D12CommandBuffer *)SDL_calloc(1, sizeof(D3D12CommandBuffer));
     if (!commandBuffer) {
@@ -8363,21 +8374,12 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
     }
     commandBuffer->commandAllocator = commandAllocator;
 
-    res = ID3D12Device_CreateCommandList(
-        renderer->device,
-        0,
-        D3D12_COMMAND_LIST_TYPE_DIRECT,
-        commandAllocator,
-        NULL,
-        D3D_GUID(D3D_IID_ID3D12GraphicsCommandList),
-        (void **)&commandList);
-
+    res = D3D12_INTERNAL_CreateCommandList(renderer, commandBuffer);
     if (FAILED(res)) {
         D3D12_INTERNAL_SetError(renderer, "Failed to create ID3D12CommandList", res);
         D3D12_INTERNAL_DestroyCommandBuffer(commandBuffer);
         return false;
     }
-    commandBuffer->graphicsCommandList = commandList;
 
     commandBuffer->renderer = renderer;
     commandBuffer->inFlightFence = NULL;
@@ -8845,18 +8847,14 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     commandBuffer->pendingTimestampWrite.pool = NULL;
     commandBuffer->activeTimestampWrite.pool = NULL;
 
-    if (!result) {
-        return false;
-    }
-
     res = ID3D12CommandAllocator_Reset(commandBuffer->commandAllocator);
-    CHECK_D3D12_ERROR_AND_RETURN("Could not reset command allocator", false);
-
-    res = ID3D12GraphicsCommandList_Reset(
-        commandBuffer->graphicsCommandList,
-        commandBuffer->commandAllocator,
-        NULL);
-    CHECK_D3D12_ERROR_AND_RETURN("Could not reset command list", false);
+    if (SUCCEEDED(res)) {
+        if (commandBuffer->graphicsCommandList) {
+            res = ID3D12GraphicsCommandList_Reset(commandBuffer->graphicsCommandList, commandBuffer->commandAllocator, NULL);
+        } else {
+            res = D3D12_INTERNAL_CreateCommandList(renderer, commandBuffer);
+        }
+    }
 
     // Return descriptor heaps to pool, pools own their own locks
     for (i = 0; i < commandBuffer->usedDescriptorHeapCount; i += 1) {
@@ -8913,6 +8911,15 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     commandBuffer->usedComputePipelineCount = 0;
     GPUResourceSet_Clear(&commandBuffer->usedComputePipelineSet);
 
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    if (cancel) {
+        // No Present will release the references acquired by GetBuffer.
+        for (i = 0; i < commandBuffer->presentDataCount; i += 1) {
+            D3D12PresentData *present = &commandBuffer->presentDatas[i];
+            ID3D12Resource_Release(present->windowData->textureContainers[present->swapchainImageIndex].activeTexture->resource);
+        }
+    }
+#endif
     // Reset presentation
     commandBuffer->presentDataCount = 0;
 
@@ -8924,6 +8931,21 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
             (SDL_GPUFence *)commandBuffer->inFlightFence);
 
         commandBuffer->inFlightFence = NULL;
+    }
+
+    // Remove this command buffer from the submitted list
+    if (!cancel) {
+        for (i = 0; i < renderer->submittedCommandBufferCount; i += 1) {
+            if (renderer->submittedCommandBuffers[i] == commandBuffer) {
+                renderer->submittedCommandBuffers[i] = renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount - 1];
+                renderer->submittedCommandBufferCount -= 1;
+            }
+        }
+    }
+
+    if (FAILED(res)) {
+        D3D12_INTERNAL_DestroyCommandBuffer(commandBuffer);
+        CHECK_D3D12_ERROR_AND_RETURN("Could not recycle command buffer", false);
     }
 
     // Return command buffer to pool
@@ -8941,30 +8963,25 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
 
     SDL_UnlockMutex(renderer->acquireCommandBufferLock);
 
-    // Remove this command buffer from the submitted list
-    if (!cancel) {
-        for (i = 0; i < renderer->submittedCommandBufferCount; i += 1) {
-            if (renderer->submittedCommandBuffers[i] == commandBuffer) {
-                renderer->submittedCommandBuffers[i] = renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount - 1];
-                renderer->submittedCommandBufferCount -= 1;
-            }
-        }
-    }
-
-    return true;
+    return result;
 }
 
-static bool D3D12_INTERNAL_Submit(
-    SDL_GPUCommandBuffer *commandBuffer,
-    SDL_GPUFence **fence)
+static HRESULT D3D12_INTERNAL_CloseCommandList(D3D12CommandBuffer *commandBuffer)
 {
-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
-    ID3D12CommandList *commandLists[1];
-    HRESULT res;
+    HRESULT res = ID3D12GraphicsCommandList_Close(commandBuffer->graphicsCommandList);
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    D3D12_INTERNAL_DrainInfoQueueMessages(commandBuffer->renderer);
+#endif
+    if (FAILED(res)) {
+        // Reset would repeat the Close error forever. Keep the allocator and replace only the list.
+        ID3D12GraphicsCommandList_Release(commandBuffer->graphicsCommandList);
+        commandBuffer->graphicsCommandList = NULL;
+    }
+    return res;
+}
 
-    SDL_LockMutex(renderer->submitLock);
-
+static void D3D12_INTERNAL_UnmapUniformBuffers(D3D12CommandBuffer *d3d12CommandBuffer)
+{
     // Unmap uniform buffers
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         if (d3d12CommandBuffer->vertexUniformBuffers[i] != NULL) {
@@ -8991,6 +9008,20 @@ static bool D3D12_INTERNAL_Submit(
             d3d12CommandBuffer->computeUniformBuffers[i]->buffer->mapPointer = NULL;
         }
     }
+}
+
+static bool D3D12_INTERNAL_Submit(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUFence **fence)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
+    ID3D12CommandList *commandLists[1];
+    HRESULT res;
+
+    SDL_LockMutex(renderer->submitLock);
+
+    D3D12_INTERNAL_UnmapUniformBuffers(d3d12CommandBuffer);
 
     // Transition present textures to present mode
     for (Uint32 i = 0; i < d3d12CommandBuffer->presentDataCount; i += 1) {
@@ -9012,12 +9043,9 @@ static bool D3D12_INTERNAL_Submit(
             &barrierDesc);
     }
 
-    // Notify the command buffer that we have completed recording
-    res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
-#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
-    D3D12_INTERNAL_DrainInfoQueueMessages(renderer);
-#endif
+    res = D3D12_INTERNAL_CloseCommandList(d3d12CommandBuffer);
     if (FAILED(res)) {
+        D3D12_INTERNAL_CleanCommandBuffer(renderer, d3d12CommandBuffer, true);
         SDL_UnlockMutex(renderer->submitLock);
         CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
     }
@@ -9027,8 +9055,18 @@ static bool D3D12_INTERNAL_Submit(
         D3D_GUID(D3D_IID_ID3D12CommandList),
         (void **)&commandLists[0]);
     if (FAILED(res)) {
+        D3D12_INTERNAL_CleanCommandBuffer(renderer, d3d12CommandBuffer, true);
         SDL_UnlockMutex(renderer->submitLock);
         CHECK_D3D12_ERROR_AND_RETURN("Failed to convert command list!", false);
+    }
+
+    // A refusal here must still be safe to cancel. Nothing has reached the queue yet.
+    d3d12CommandBuffer->inFlightFence = D3D12_INTERNAL_AcquireFence(renderer);
+    if (!d3d12CommandBuffer->inFlightFence) {
+        ID3D12CommandList_Release(commandLists[0]);
+        D3D12_INTERNAL_CleanCommandBuffer(renderer, d3d12CommandBuffer, true);
+        SDL_UnlockMutex(renderer->submitLock);
+        return false;
     }
 
     // Submit the command list to the queue
@@ -9038,21 +9076,6 @@ static bool D3D12_INTERNAL_Submit(
         commandLists);
 
     ID3D12CommandList_Release(commandLists[0]);
-
-    // Acquire a fence and set it to the in-flight fence
-    d3d12CommandBuffer->inFlightFence = D3D12_INTERNAL_AcquireFence(renderer);
-    if (!d3d12CommandBuffer->inFlightFence) {
-        SDL_UnlockMutex(renderer->submitLock);
-        return false;
-    }
-
-    // Return the fence while submitLock is held, another thread could
-    // recycle this command buffer as soon as the lock is released.
-    // The caller of SDL_SubmitGPUCommandBufferAndAcquireFence holds a reference of its own.
-    if (fence) {
-        (void)SDL_AtomicIncRef(&d3d12CommandBuffer->inFlightFence->referenceCount);
-        *fence = (SDL_GPUFence *)d3d12CommandBuffer->inFlightFence;
-    }
 
     // Mark that a fence should be signaled after command list execution
     res = ID3D12CommandQueue_Signal(
@@ -9064,7 +9087,14 @@ static bool D3D12_INTERNAL_Submit(
         CHECK_D3D12_ERROR_AND_RETURN("Failed to enqueue fence signal!", false);
     }
 
-    // Mark the command buffer as submitted
+    // Return the fence while submitLock is held, another thread could
+    // recycle this command buffer as soon as the lock is released.
+    // The caller of SDL_SubmitGPUCommandBufferAndAcquireFence holds a reference of its own.
+    if (fence) {
+        (void)SDL_AtomicIncRef(&d3d12CommandBuffer->inFlightFence->referenceCount);
+        *fence = (SDL_GPUFence *)d3d12CommandBuffer->inFlightFence;
+    }
+
     if (renderer->submittedCommandBufferCount + 1 >= renderer->submittedCommandBufferCapacity) {
         renderer->submittedCommandBufferCapacity = renderer->submittedCommandBufferCount + 1;
 
@@ -9176,17 +9206,14 @@ static bool D3D12_Cancel(
     bool result;
     HRESULT res;
 
-    // Notify the command buffer that we have completed recording
-    res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
-#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
-    D3D12_INTERNAL_DrainInfoQueueMessages(renderer);
-#endif
-    CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
+    D3D12_INTERNAL_UnmapUniformBuffers(d3d12CommandBuffer);
+    res = D3D12_INTERNAL_CloseCommandList(d3d12CommandBuffer);
 
     SDL_LockMutex(renderer->submitLock);
     result = D3D12_INTERNAL_CleanCommandBuffer(renderer, d3d12CommandBuffer, true);
     SDL_UnlockMutex(renderer->submitLock);
 
+    CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
     return result;
 }
 

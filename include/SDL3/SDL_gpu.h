@@ -2533,8 +2533,8 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDevice(
  *   version wrote, gives an empty cache, which a successful destroy writes
  *   over it; the device writes a new file beside it and renames it over the
  *   file, so a run reading it meanwhile reads one whole cache. The directory
- *   must exist. Only the Vulkan backend has a pipeline cache today; the others
- *   ignore this property.
+ *   must exist. Vulkan and D3D12 on Windows with pipeline library support use
+ *   this property; other backends ignore it.
  *
  * With the Vulkan backend:
  *
@@ -2809,6 +2809,10 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * tile pipelines (SDL_CreateGPUTilePipeline). Only the Metal backend on an
  * Apple GPU sets it.
  *
+ * `SDL_PROP_GPU_DEVICE_D3D12_PIPELINE_CACHE_HITS_NUMBER`: on Windows with a
+ * cache file requested, the number of pipelines successfully loaded from the
+ * D3D12 library, or -1 when the driver does not support libraries.
+ *
  * `SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN`: true when compute shaders may
  * trace rays (SDL_CreateGPUAccelerationStructure): the device was created with
  * SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAY_QUERIES_BOOLEAN and its GPU and
@@ -2876,6 +2880,7 @@ extern SDL_DECLSPEC void * SDLCALL SDL_GetGPUTextureNativeHandle(
 #define SDL_PROP_GPU_DEVICE_FRAMEBUFFER_FETCH_BOOLEAN   "SDL.gpu.device.framebuffer_fetch"
 #define SDL_PROP_GPU_DEVICE_TILE_PIPELINES_BOOLEAN      "SDL.gpu.device.tile_pipelines"
 #define SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN         "SDL.gpu.device.ray_queries"
+#define SDL_PROP_GPU_DEVICE_D3D12_PIPELINE_CACHE_HITS_NUMBER "SDL.gpu.device.d3d12.pipelinecache.hits"
 
 
 /* State Creation */

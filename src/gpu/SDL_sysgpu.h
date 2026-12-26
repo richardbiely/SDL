@@ -726,6 +726,8 @@ static inline Uint32 BytesPerRow(
 extern "C" {
 #endif // __cplusplus
 
+bool SDL_GPU_WritePipelineCacheFile(const char *path, const void *data, size_t size);
+
 SDL_GPUGraphicsPipeline *SDL_GPU_FetchBlitPipeline(
     SDL_GPUDevice *device,
     SDL_GPUTextureType sourceTextureType,

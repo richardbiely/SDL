@@ -5375,40 +5375,6 @@ static bool VULKAN_INTERNAL_CreatePipelineCache(
     return true;
 }
 
-/* Writes `size` bytes to a new file beside `path` and renames it over `path`, so a process
- * loading the cache meanwhile, or saving its own at once, reads one whole file, never a part.
- */
-static bool VULKAN_INTERNAL_WritePipelineCacheFile(
-    const char *path,
-    const void *data,
-    size_t size)
-{
-    char *temporary = NULL;
-    SDL_IOStream *stream;
-    bool written;
-    // The counter and this frame's address (a process of its own under ASLR) name the part file;
-    // "x" refuses one that another process holds.
-    const Uint64 nonce = SDL_GetPerformanceCounter() ^ (Uint64)(uintptr_t)&temporary;
-
-    if (SDL_asprintf(&temporary, "%s.%016" SDL_PRIx64 ".part", path, nonce) < 0) {
-        return false;
-    }
-    stream = SDL_IOFromFile(temporary, "wbx");
-    if (stream == NULL) {
-        SDL_free(temporary);
-        return false;
-    }
-    written = SDL_WriteIO(stream, data, size) == size;
-    written = SDL_CloseIO(stream) && written;
-    written = written && SDL_RenamePath(temporary, path);
-    if (!written) {
-        const char *reason = SDL_GetError();
-        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Cannot write pipeline cache %s: %s", path, reason);
-        SDL_RemovePath(temporary);
-    }
-    SDL_free(temporary);
-    return written;
-}
 
 /* Saves the pipeline cache to its file when it holds pipelines the file does not, then destroys
  * it. The device must be idle.
@@ -5440,7 +5406,7 @@ static void VULKAN_INTERNAL_SavePipelineCache(
                 SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Cannot save pipeline cache %s: vkGetPipelineCacheData %s", renderer->pipelineCacheFile, VkErrorMessages(vulkanResult));
             } else if (size != renderer->pipelineCacheLoadedSize ||
                        SDL_murmur3_32(data, size, 0) != renderer->pipelineCacheLoadedHash) {
-                VULKAN_INTERNAL_WritePipelineCacheFile(renderer->pipelineCacheFile, data, size);
+                SDL_GPU_WritePipelineCacheFile(renderer->pipelineCacheFile, data, size);
             }
             SDL_free(data);
         }

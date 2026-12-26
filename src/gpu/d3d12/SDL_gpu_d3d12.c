@@ -166,6 +166,10 @@ static const IID D3D_IID_IDXGIInfoQueue = { 0xd67441c7, 0x672a, 0x476f, { 0x9e, 
 static const GUID D3D_IID_DXGI_DEBUG_ALL = { 0xe48ae283, 0xda80, 0x490b, { 0x87, 0xe6, 0x43, 0xe9, 0xa9, 0xcf, 0xda, 0x08 } };
 
 static const IID D3D_IID_ID3D12Device = { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
+#ifdef SDL_PLATFORM_WINDOWS
+static const IID D3D_IID_ID3D12Device1 = { 0x77acce80, 0x638e, 0x4e65, { 0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e } };
+static const IID D3D_IID_ID3D12PipelineLibrary = { 0xc64226a8, 0x9201, 0x46af, { 0xb4, 0xcc, 0x53, 0xfb, 0x9f, 0xf7, 0x41, 0x4f } };
+#endif
 static const IID D3D_IID_ID3D12Device5 = { 0x8b4f173b, 0x2fea, 0x4b80, { 0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d } };
 static const IID D3D_IID_ID3D12CommandQueue = { 0x0ec870a6, 0x5d7e, 0x4c22, { 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed } };
 static const IID D3D_IID_ID3D12DescriptorHeap = { 0x8efb471d, 0x616c, 0x4f49, { 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 } };
@@ -907,6 +911,14 @@ struct D3D12Renderer
     BOOL supportsTearing;
     SDL_SharedObject *d3d12_dll;
     ID3D12Device *device;
+#ifdef SDL_PLATFORM_WINDOWS
+    ID3D12PipelineLibrary *pipelineLibrary;
+    SDL_Mutex *pipelineLibraryLock;
+    void *pipelineLibraryData;
+    char *pipelineLibraryFile;
+    Sint64 pipelineLibraryHits;
+    bool pipelineLibraryDirty;
+#endif
     ID3D12Device5 *rayQueryDevice; // the same device, or NULL when it does not trace ray queries
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE pD3D12SerializeRootSignature;
     char *semantic;
@@ -1174,6 +1186,7 @@ struct D3D12Shader
 typedef struct D3D12GraphicsRootSignature
 {
     ID3D12RootSignature *handle;
+    Uint32 cacheKey;
 
     Sint32 vertexSamplerRootIndex;
     Sint32 vertexSamplerTextureRootIndex;
@@ -1206,6 +1219,7 @@ struct D3D12GraphicsPipeline
 typedef struct D3D12ComputeRootSignature
 {
     ID3D12RootSignature *handle;
+    Uint32 cacheKey;
 
     Sint32 samplerRootIndex;
     Sint32 samplerTextureRootIndex;
@@ -1717,8 +1731,89 @@ static void D3D12_INTERNAL_DestroyFence(D3D12Fence *fence)
     SDL_free(fence);
 }
 
+#ifdef SDL_PLATFORM_WINDOWS
+// The runtime checks its own adapter and driver identifiers. Check the file before
+// passing it to the driver too: a partial or damaged library must be a cold start.
+typedef struct D3D12PipelineCacheHeader
+{
+    Uint32 magic;
+    Uint32 checksum;
+} D3D12PipelineCacheHeader;
+
+#define D3D12_CACHE_MAGIC SDL_FOURCC('P', 'S', 'O', '1')
+#define D3D12_CACHE_LIMIT (256 * 1024 * 1024)
+
+static void D3D12_INTERNAL_OpenPipelineLibrary(D3D12Renderer *renderer, SDL_PropertiesID props)
+{
+    const char *path = SDL_GetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_FILE_STRING, NULL);
+    D3D12_FEATURE_DATA_SHADER_CACHE support;
+    ID3D12Device1 *device;
+    SDL_PathInfo info;
+    HRESULT res = E_FAIL;
+    if (!path || !*path) {
+        return;
+    }
+    if (FAILED(ID3D12Device_CheckFeatureSupport(renderer->device, D3D12_FEATURE_SHADER_CACHE, &support, sizeof(support))) ||
+        !(support.SupportFlags & D3D12_SHADER_CACHE_SUPPORT_LIBRARY) ||
+        FAILED(ID3D12Device_QueryInterface(renderer->device, D3D_GUID(D3D_IID_ID3D12Device1), (void **)&device))) {
+        SDL_SetNumberProperty(renderer->props, SDL_PROP_GPU_DEVICE_D3D12_PIPELINE_CACHE_HITS_NUMBER, -1);
+        return;
+    }
+    if (SDL_GetPathInfo(path, &info) && info.size > sizeof(D3D12PipelineCacheHeader) && info.size <= D3D12_CACHE_LIMIT) {
+        size_t size;
+        D3D12PipelineCacheHeader *file = (D3D12PipelineCacheHeader *)SDL_LoadFile(path, &size);
+        if (file && size > sizeof(*file) && size <= D3D12_CACHE_LIMIT && file->magic == D3D12_CACHE_MAGIC &&
+            file->checksum == SDL_murmur3_32(file + 1, size - sizeof(*file), 0)) {
+            res = ID3D12Device1_CreatePipelineLibrary(device, file + 1, size - sizeof(*file),
+                                                       D3D_GUID(D3D_IID_ID3D12PipelineLibrary), (void **)&renderer->pipelineLibrary);
+        }
+        if (SUCCEEDED(res)) {
+            // CreatePipelineLibrary borrows the bytes until the library is released.
+            renderer->pipelineLibraryData = file;
+        } else {
+            SDL_free(file);
+        }
+    }
+    if (FAILED(res)) {
+        res = ID3D12Device1_CreatePipelineLibrary(device, NULL, 0, D3D_GUID(D3D_IID_ID3D12PipelineLibrary), (void **)&renderer->pipelineLibrary);
+    }
+    ID3D12Device1_Release(device);
+    if (SUCCEEDED(res)) {
+        renderer->pipelineLibraryLock = SDL_CreateMutex();
+        renderer->pipelineLibraryFile = SDL_strdup(path);
+        SDL_SetNumberProperty(renderer->props, SDL_PROP_GPU_DEVICE_D3D12_PIPELINE_CACHE_HITS_NUMBER, 0);
+    }
+}
+
+static void D3D12_INTERNAL_ClosePipelineLibrary(D3D12Renderer *renderer)
+{
+    if (!renderer->pipelineLibrary) {
+        return;
+    }
+    if (renderer->pipelineLibraryDirty && renderer->pipelineLibraryFile) {
+        size_t size = ID3D12PipelineLibrary_GetSerializedSize(renderer->pipelineLibrary);
+        if (size && size <= D3D12_CACHE_LIMIT - sizeof(D3D12PipelineCacheHeader)) {
+            D3D12PipelineCacheHeader *file = (D3D12PipelineCacheHeader *)SDL_malloc(sizeof(*file) + size);
+            if (file && SUCCEEDED(ID3D12PipelineLibrary_Serialize(renderer->pipelineLibrary, file + 1, size))) {
+                file->magic = D3D12_CACHE_MAGIC;
+                file->checksum = SDL_murmur3_32(file + 1, size, 0);
+                SDL_GPU_WritePipelineCacheFile(renderer->pipelineLibraryFile, file, sizeof(*file) + size);
+            }
+            SDL_free(file);
+        }
+    }
+    ID3D12PipelineLibrary_Release(renderer->pipelineLibrary);
+    SDL_DestroyMutex(renderer->pipelineLibraryLock);
+    SDL_free(renderer->pipelineLibraryData);
+    SDL_free(renderer->pipelineLibraryFile);
+}
+#endif
+
 static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
 {
+#ifdef SDL_PLATFORM_WINDOWS
+    D3D12_INTERNAL_ClosePipelineLibrary(renderer);
+#endif
     // Release uniform buffers
     for (Uint32 i = 0; i < renderer->uniformBufferPoolCount; i += 1) {
         D3D12_INTERNAL_DestroyBuffer(
@@ -2814,6 +2909,7 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
         ID3D10Blob_GetBufferSize(serializedRootSignature),
         D3D_GUID(D3D_IID_ID3D12RootSignature),
         (void **)&rootSignature);
+    d3d12GraphicsRootSignature->cacheKey = SDL_murmur3_32(ID3D10Blob_GetBufferPointer(serializedRootSignature), ID3D10Blob_GetBufferSize(serializedRootSignature), 0);
     ID3D10Blob_Release(serializedRootSignature);
 
     if (FAILED(res)) {
@@ -3107,6 +3203,7 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
         ID3D10Blob_GetBufferSize(serializedRootSignature),
         D3D_GUID(D3D_IID_ID3D12RootSignature),
         (void **)&rootSignature);
+    d3d12ComputeRootSignature->cacheKey = SDL_murmur3_32(ID3D10Blob_GetBufferPointer(serializedRootSignature), ID3D10Blob_GetBufferSize(serializedRootSignature), 0);
     ID3D10Blob_Release(serializedRootSignature);
 
     if (FAILED(res)) {
@@ -3120,6 +3217,79 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
 
     d3d12ComputeRootSignature->handle = rootSignature;
     return d3d12ComputeRootSignature;
+}
+
+#ifdef SDL_PLATFORM_WINDOWS
+// Hash the data, not process addresses. The library also checks the full descriptor
+// on load: a name collision is a miss, never a different pipeline.
+static Uint32 D3D12_INTERNAL_GraphicsKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, const char *semantic)
+{
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC state = *desc;
+    Uint32 hash = SDL_murmur3_32(semantic, SDL_strlen(semantic), 0);
+    state.pRootSignature = NULL;
+    state.VS.pShaderBytecode = NULL;
+    state.PS.pShaderBytecode = NULL;
+    state.InputLayout.pInputElementDescs = NULL;
+    hash = SDL_murmur3_32(&state, sizeof(state), hash);
+    for (UINT i = 0; i < desc->InputLayout.NumElements; ++i) {
+        D3D12_INPUT_ELEMENT_DESC element = desc->InputLayout.pInputElementDescs[i];
+        element.SemanticName = NULL;
+        hash = SDL_murmur3_32(&element, sizeof(element), hash);
+    }
+    return hash;
+}
+#endif
+
+static HRESULT D3D12_INTERNAL_CreatePipelineState(
+    D3D12Renderer *renderer,
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC *graphics,
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC *compute,
+    Uint32 signature,
+    ID3D12PipelineState **pipeline)
+{
+    HRESULT res;
+#ifdef SDL_PLATFORM_WINDOWS
+    wchar_t name[40];
+    if (renderer->pipelineLibrary && renderer->pipelineLibraryLock) {
+        if (graphics) {
+            SDL_swprintf(name, SDL_arraysize(name), L"G%08x%08x%08x%08x", signature,
+                         SDL_murmur3_32(graphics->VS.pShaderBytecode, graphics->VS.BytecodeLength, 0),
+                         SDL_murmur3_32(graphics->PS.pShaderBytecode, graphics->PS.BytecodeLength, 0),
+                         D3D12_INTERNAL_GraphicsKey(graphics, renderer->semantic));
+        } else {
+            SDL_swprintf(name, SDL_arraysize(name), L"C%08x%08x", signature,
+                         SDL_murmur3_32(compute->CS.pShaderBytecode, compute->CS.BytecodeLength, 0));
+        }
+        // Concurrent loads of the same PSO require synchronization. Never hold the
+        // lock across driver compilation of a missing PSO.
+        if (renderer->pipelineLibraryData) {
+            SDL_LockMutex(renderer->pipelineLibraryLock);
+            res = graphics ? ID3D12PipelineLibrary_LoadGraphicsPipeline(renderer->pipelineLibrary, name, graphics, D3D_GUID(D3D_IID_ID3D12PipelineState), (void **)pipeline)
+                           : ID3D12PipelineLibrary_LoadComputePipeline(renderer->pipelineLibrary, name, compute, D3D_GUID(D3D_IID_ID3D12PipelineState), (void **)pipeline);
+            if (SUCCEEDED(res)) {
+                SDL_SetNumberProperty(renderer->props, SDL_PROP_GPU_DEVICE_D3D12_PIPELINE_CACHE_HITS_NUMBER, ++renderer->pipelineLibraryHits);
+            }
+            SDL_UnlockMutex(renderer->pipelineLibraryLock);
+            if (SUCCEEDED(res)) {
+                return res;
+            }
+        }
+    }
+#else
+    (void)signature;
+#endif
+    res = graphics ? ID3D12Device_CreateGraphicsPipelineState(renderer->device, graphics, D3D_GUID(D3D_IID_ID3D12PipelineState), (void **)pipeline)
+                   : ID3D12Device_CreateComputePipelineState(renderer->device, compute, D3D_GUID(D3D_IID_ID3D12PipelineState), (void **)pipeline);
+#ifdef SDL_PLATFORM_WINDOWS
+    if (SUCCEEDED(res) && renderer->pipelineLibrary && renderer->pipelineLibraryLock) {
+        SDL_LockMutex(renderer->pipelineLibraryLock);
+        if (SUCCEEDED(ID3D12PipelineLibrary_StorePipeline(renderer->pipelineLibrary, name, *pipeline))) {
+            renderer->pipelineLibraryDirty = true;
+        }
+        SDL_UnlockMutex(renderer->pipelineLibraryLock);
+    }
+#endif
+    return res;
 }
 
 static SDL_GPUComputePipeline *D3D12_CreateComputePipeline(
@@ -3163,11 +3333,7 @@ static SDL_GPUComputePipeline *D3D12_CreateComputePipeline(
     pipelineDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
     pipelineDesc.NodeMask = 0;
 
-    HRESULT res = ID3D12Device_CreateComputePipelineState(
-        renderer->device,
-        &pipelineDesc,
-        D3D_GUID(D3D_IID_ID3D12PipelineState),
-        (void **)&pipelineState);
+    HRESULT res = D3D12_INTERNAL_CreatePipelineState(renderer, NULL, &pipelineDesc, rootSignature->cacheKey, &pipelineState);
 
     if (FAILED(res)) {
         D3D12_INTERNAL_SetError(renderer, "Could not create compute pipeline state", res);
@@ -3260,6 +3426,7 @@ static bool D3D12_INTERNAL_ConvertBlendState(
 
     for (UINT i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
         D3D12_RENDER_TARGET_BLEND_DESC rtBlendDesc;
+        SDL_zero(rtBlendDesc);
         rtBlendDesc.BlendEnable = FALSE;
         rtBlendDesc.LogicOpEnable = FALSE;
         rtBlendDesc.SrcBlend = D3D12_BLEND_ONE;
@@ -3458,11 +3625,7 @@ static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
     psoDesc.pRootSignature = rootSignature->handle;
     ID3D12PipelineState *pipelineState;
 
-    HRESULT res = ID3D12Device_CreateGraphicsPipelineState(
-        renderer->device,
-        &psoDesc,
-        D3D_GUID(D3D_IID_ID3D12PipelineState),
-        (void **)&pipelineState);
+    HRESULT res = D3D12_INTERNAL_CreatePipelineState(renderer, &psoDesc, NULL, rootSignature->cacheKey, &pipelineState);
     if (FAILED(res)) {
         D3D12_INTERNAL_SetError(renderer, "Could not create graphics pipeline state", res);
         D3D12_INTERNAL_DestroyGraphicsPipeline(pipeline);
@@ -10710,6 +10873,9 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
         result->BindComputeTextureArray = D3D12_BindComputeTextureArray;
         result->BindComputeStorageBufferArray = D3D12_BindComputeStorageBufferArray;
     }
+#ifdef SDL_PLATFORM_WINDOWS
+    D3D12_INTERNAL_OpenPipelineLibrary(renderer, props);
+#endif
     SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN, renderer->rayQueryDevice != NULL);
     result->driverData = (SDL_GPURenderer *)renderer;
     result->shader_formats = shaderFormats;

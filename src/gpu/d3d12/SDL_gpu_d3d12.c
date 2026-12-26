@@ -6107,6 +6107,39 @@ static void D3D12_BindComputeSamplers(
     }
 }
 
+// A resource changes its state with the first slot that takes it and back with the last that lets go
+// of it, since the same one may be bound to several.
+static void D3D12_INTERNAL_SetComputeReadOnlyStorageTexture(
+    D3D12CommandBuffer *commandBuffer,
+    Uint32 slot,
+    D3D12Texture *texture)
+{
+    D3D12Texture **slots = commandBuffer->computeReadOnlyStorageTextures;
+    D3D12Texture *previous = slots[slot];
+    bool previousBound = false;
+    bool textureBound = false;
+
+    slots[slot] = NULL;
+    for (Uint32 i = 0; i < MAX_STORAGE_TEXTURES_PER_STAGE; i += 1) {
+        previousBound |= slots[i] == previous;
+        textureBound |= slots[i] == texture;
+    }
+
+    if (previous != NULL && !previousBound) {
+        D3D12_INTERNAL_TextureTransitionToDefaultUsage(
+            commandBuffer,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            previous);
+    }
+    if (texture != NULL && !textureBound) {
+        D3D12_INTERNAL_TextureTransitionFromDefaultUsage(
+            commandBuffer,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            texture);
+    }
+    slots[slot] = texture;
+}
+
 static void D3D12_BindComputeStorageTextures(
     SDL_GPUCommandBuffer *commandBuffer,
     Uint32 firstSlot,
@@ -6119,29 +6152,47 @@ static void D3D12_BindComputeStorageTextures(
         D3D12TextureContainer *container = (D3D12TextureContainer *)storageTextures[i];
 
         if (d3d12CommandBuffer->computeReadOnlyStorageTextures[firstSlot + i] != container->activeTexture) {
-            /* If a different texture was in this slot, transition it back to its default usage */
-            if (d3d12CommandBuffer->computeReadOnlyStorageTextures[firstSlot + i] != NULL) {
-                D3D12_INTERNAL_TextureTransitionToDefaultUsage(
-                    d3d12CommandBuffer,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    d3d12CommandBuffer->computeReadOnlyStorageTextures[firstSlot + i]);
-            }
-
-            /* Then transition the new texture and prepare it for binding */
-            D3D12_INTERNAL_TextureTransitionFromDefaultUsage(
-                d3d12CommandBuffer,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                container->activeTexture);
+            D3D12_INTERNAL_SetComputeReadOnlyStorageTexture(d3d12CommandBuffer, firstSlot + i, container->activeTexture);
 
             D3D12_INTERNAL_TrackTexture(
                 d3d12CommandBuffer,
                 container->activeTexture);
 
-            d3d12CommandBuffer->computeReadOnlyStorageTextures[firstSlot + i] = container->activeTexture;
             d3d12CommandBuffer->computeReadOnlyStorageTextureDescriptorHandles[firstSlot + i] = container->activeTexture->srvHandle.cpuHandle;
             d3d12CommandBuffer->needComputeReadOnlyStorageTextureBind = true;
         }
     }
+}
+
+static void D3D12_INTERNAL_SetComputeReadOnlyStorageBuffer(
+    D3D12CommandBuffer *commandBuffer,
+    Uint32 slot,
+    D3D12Buffer *buffer)
+{
+    D3D12Buffer **slots = commandBuffer->computeReadOnlyStorageBuffers;
+    D3D12Buffer *previous = slots[slot];
+    bool previousBound = false;
+    bool bufferBound = false;
+
+    slots[slot] = NULL;
+    for (Uint32 i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
+        previousBound |= slots[i] == previous;
+        bufferBound |= slots[i] == buffer;
+    }
+
+    if (previous != NULL && !previousBound) {
+        D3D12_INTERNAL_BufferTransitionToDefaultUsage(
+            commandBuffer,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            previous);
+    }
+    if (buffer != NULL && !bufferBound) {
+        D3D12_INTERNAL_BufferTransitionFromDefaultUsage(
+            commandBuffer,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            buffer);
+    }
+    slots[slot] = buffer;
 }
 
 static void D3D12_BindComputeStorageBuffers(
@@ -6157,25 +6208,12 @@ static void D3D12_BindComputeStorageBuffers(
         D3D12Buffer *buffer = container->activeBuffer;
 
         if (d3d12CommandBuffer->computeReadOnlyStorageBuffers[firstSlot + i] != buffer) {
-            /* If a different buffer was in this slot, transition it back to its default usage */
-            if (d3d12CommandBuffer->computeReadOnlyStorageBuffers[firstSlot + i] != NULL) {
-                D3D12_INTERNAL_BufferTransitionToDefaultUsage(
-                    d3d12CommandBuffer,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    d3d12CommandBuffer->computeReadOnlyStorageBuffers[firstSlot + i]);
-            }
-
-            /* Then transition the new buffer and prepare it for binding */
-            D3D12_INTERNAL_BufferTransitionFromDefaultUsage(
-                d3d12CommandBuffer,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                buffer);
+            D3D12_INTERNAL_SetComputeReadOnlyStorageBuffer(d3d12CommandBuffer, firstSlot + i, buffer);
 
             D3D12_INTERNAL_TrackBuffer(
                 d3d12CommandBuffer,
                 buffer);
 
-            d3d12CommandBuffer->computeReadOnlyStorageBuffers[firstSlot + i] = buffer;
             d3d12CommandBuffer->computeReadOnlyStorageBufferDescriptorHandles[firstSlot + i] = buffer->srvDescriptor.cpuHandle;
             d3d12CommandBuffer->needComputeReadOnlyStorageBufferBind = true;
         }
@@ -6423,25 +6461,11 @@ static void D3D12_EndComputePass(
     d3d12CommandBuffer->computeReadWriteStorageBufferCount = 0;
 
     for (Uint32 i = 0; i < MAX_STORAGE_TEXTURES_PER_STAGE; i += 1) {
-        if (d3d12CommandBuffer->computeReadOnlyStorageTextures[i]) {
-            D3D12_INTERNAL_TextureTransitionToDefaultUsage(
-                d3d12CommandBuffer,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                d3d12CommandBuffer->computeReadOnlyStorageTextures[i]);
-
-            d3d12CommandBuffer->computeReadOnlyStorageTextures[i] = NULL;
-        }
+        D3D12_INTERNAL_SetComputeReadOnlyStorageTexture(d3d12CommandBuffer, i, NULL);
     }
 
     for (Uint32 i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
-        if (d3d12CommandBuffer->computeReadOnlyStorageBuffers[i]) {
-            D3D12_INTERNAL_BufferTransitionToDefaultUsage(
-                d3d12CommandBuffer,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                d3d12CommandBuffer->computeReadOnlyStorageBuffers[i]);
-
-            d3d12CommandBuffer->computeReadOnlyStorageBuffers[i] = NULL;
-        }
+        D3D12_INTERNAL_SetComputeReadOnlyStorageBuffer(d3d12CommandBuffer, i, NULL);
     }
 
     SDL_zeroa(d3d12CommandBuffer->computeSamplerTextureDescriptorHandles);

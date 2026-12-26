@@ -2814,6 +2814,7 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
         ID3D10Blob_GetBufferSize(serializedRootSignature),
         D3D_GUID(D3D_IID_ID3D12RootSignature),
         (void **)&rootSignature);
+    ID3D10Blob_Release(serializedRootSignature);
 
     if (FAILED(res)) {
         if (errorBlob) {
@@ -3106,6 +3107,7 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
         ID3D10Blob_GetBufferSize(serializedRootSignature),
         D3D_GUID(D3D_IID_ID3D12RootSignature),
         (void **)&rootSignature);
+    ID3D10Blob_Release(serializedRootSignature);
 
     if (FAILED(res)) {
         if (errorBlob) {
@@ -3169,6 +3171,7 @@ static SDL_GPUComputePipeline *D3D12_CreateComputePipeline(
 
     if (FAILED(res)) {
         D3D12_INTERNAL_SetError(renderer, "Could not create compute pipeline state", res);
+        D3D12_INTERNAL_DestroyComputeRootSignature(rootSignature);
         return NULL;
     }
 
@@ -3177,6 +3180,7 @@ static SDL_GPUComputePipeline *D3D12_CreateComputePipeline(
 
     if (!computePipeline) {
         ID3D12PipelineState_Release(pipelineState);
+        D3D12_INTERNAL_DestroyComputeRootSignature(rootSignature);
         return NULL;
     }
 
@@ -8979,7 +8983,13 @@ static bool D3D12_INTERNAL_Submit(
             d3d12CommandBuffer->fragmentUniformBuffers[i]->buffer->mapPointer = NULL;
         }
 
-        // TODO: compute uniforms
+        if (d3d12CommandBuffer->computeUniformBuffers[i] != NULL) {
+            ID3D12Resource_Unmap(
+                d3d12CommandBuffer->computeUniformBuffers[i]->buffer->handle,
+                0,
+                NULL);
+            d3d12CommandBuffer->computeUniformBuffers[i]->buffer->mapPointer = NULL;
+        }
     }
 
     // Transition present textures to present mode
@@ -9007,7 +9017,10 @@ static bool D3D12_INTERNAL_Submit(
 #if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
     D3D12_INTERNAL_DrainInfoQueueMessages(renderer);
 #endif
-    CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
+    if (FAILED(res)) {
+        SDL_UnlockMutex(renderer->submitLock);
+        CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
+    }
 
     res = ID3D12GraphicsCommandList_QueryInterface(
         d3d12CommandBuffer->graphicsCommandList,

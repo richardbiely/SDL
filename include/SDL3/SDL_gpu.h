@@ -4914,9 +4914,8 @@ extern SDL_DECLSPEC bool SDLCALL SDL_GetGPUTimestampQueryResults(
 /**
  * Reads the GPU timestamp counter now, for aligning GPU and CPU timelines.
  *
- * On Vulkan this submits a command buffer and waits for it, so the value
- * lags the moment of the call by the submission latency. D3D12 reads the
- * queue's clock directly.
+ * On Vulkan and D3D12 this submits a command buffer and waits for it, so the
+ * value lags the moment of the call by the submission latency.
  *
  * \param device a GPU context.
  * \param pool a timestamp query pool of the device.

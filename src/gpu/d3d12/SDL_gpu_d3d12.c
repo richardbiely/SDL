@@ -1321,6 +1321,8 @@ struct D3D12UniformBuffer
 static void D3D12_ReleaseWindow(SDL_GPURenderer *driverData, SDL_Window *window);
 static bool D3D12_Wait(SDL_GPURenderer *driverData);
 static bool D3D12_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GPUFence *const *fences, Uint32 numFences);
+static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(SDL_GPURenderer *driverData);
+static SDL_GPUFence *D3D12_SubmitAndAcquireFence(SDL_GPUCommandBuffer *commandBuffer);
 static void D3D12_INTERNAL_ReleaseBlitPipelines(SDL_GPURenderer *driverData);
 static void D3D12_INTERNAL_DrainInfoQueueMessages(D3D12Renderer *renderer);
 
@@ -4864,7 +4866,8 @@ static SDL_GPUTimestampQueryPool *D3D12_CreateTimestampQueryPool(
 
     SDL_zero(heapDesc);
     heapDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    heapDesc.Count = numTimestamps;
+    // The last timestamp is the calibration's own
+    heapDesc.Count = numTimestamps + 1;
     res = ID3D12Device_CreateQueryHeap(
         renderer->device,
         &heapDesc,
@@ -4884,7 +4887,7 @@ static SDL_GPUTimestampQueryPool *D3D12_CreateTimestampQueryPool(
     SDL_zero(desc);
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    desc.Width = (UINT64)numTimestamps * sizeof(Uint64);
+    desc.Width = ((UINT64)numTimestamps + 1) * sizeof(Uint64);
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
@@ -4969,19 +4972,32 @@ static bool D3D12_GetTimestampCalibration(
     Uint64 *gpuTimestamp,
     float *nanosecondsPerTick)
 {
-    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
     D3D12TimestampQueryPool *pool = (D3D12TimestampQueryPool *)timestampQueryPool;
-    UINT64 gpu = 0;
-    UINT64 cpu = 0;
 
-    // Reads the queue's clock directly, with no submission
-    const HRESULT res = ID3D12CommandQueue_GetClockCalibration(renderer->commandQueue, &gpu, &cpu);
-    if (FAILED(res)) {
-        D3D12_INTERNAL_SetError(renderer, "Could not read the GPU clock!", res);
+    // GetClockCalibration can count from another start than the pass timestamps (seen on AMD),
+    // so the GPU writes a timestamp of its own past the pool's last one
+    D3D12CommandBuffer *commandBuffer = (D3D12CommandBuffer *)D3D12_AcquireCommandBuffer(driverData);
+    if (commandBuffer == NULL) {
+        return false;
+    }
+    ID3D12GraphicsCommandList_EndQuery(
+        commandBuffer->graphicsCommandList,
+        pool->heap,
+        D3D12_QUERY_TYPE_TIMESTAMP,
+        pool->count);
+    D3D12_INTERNAL_ResolveTimestamp(commandBuffer, pool, pool->count);
+
+    SDL_GPUFence *fence = D3D12_SubmitAndAcquireFence((SDL_GPUCommandBuffer *)commandBuffer);
+    if (fence == NULL) {
+        return false;
+    }
+    const bool completed = D3D12_WaitForFences(driverData, true, &fence, 1);
+    D3D12_ReleaseFence(driverData, fence);
+    if (!completed) {
         return false;
     }
 
-    *gpuTimestamp = gpu;
+    *gpuTimestamp = pool->values[pool->count];
     *nanosecondsPerTick = (float)(1000000000.0 / (double)pool->frequency);
     return true;
 }

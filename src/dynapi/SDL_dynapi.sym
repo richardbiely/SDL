@@ -1288,6 +1288,10 @@ SDL3_0.0.0 {
     SDL_BindGPUComputeStorageBufferArray;
     SDL_GetGPUCommandBufferNativeHandle;
     SDL_GetGPUTextureNativeHandle;
+    SDL_GetGPUAccelerationStructureSize;
+    SDL_QueryGPUAccelerationStructureCompactedSize;
+    SDL_CompactGPUAccelerationStructures;
+    SDL_GetGPUMemoryInfo;
     # extra symbols go here (don't modify this line)
   local: *;
 };

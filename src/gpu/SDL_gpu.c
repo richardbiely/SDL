@@ -846,6 +846,27 @@ SDL_PropertiesID SDL_GetGPUDeviceProperties(SDL_GPUDevice *device)
     return device->GetDeviceProperties(device);
 }
 
+bool SDL_GetGPUMemoryInfo(
+    SDL_GPUDevice *device,
+    SDL_GPUMemoryInfo *info)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+
+    CHECK_PARAM(info == NULL) {
+        SDL_InvalidParamError("info");
+        return false;
+    }
+
+    SDL_zerop(info);
+
+    if (device->GetMemoryInfo == NULL) {
+        SDL_Unsupported();
+        return false;
+    }
+
+    return device->GetMemoryInfo(device->driverData, info);
+}
+
 void *SDL_GetGPUCommandBufferNativeHandle(SDL_GPUCommandBuffer *command_buffer)
 {
     CHECK_PARAM(command_buffer == NULL) {
@@ -3993,6 +4014,26 @@ SDL_GPUAccelerationStructure *SDL_CreateGPUAccelerationStructure(
         return NULL;
     }
 
+    const bool allow_compaction = createinfo->props != 0 &&
+        SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_ALLOW_COMPACTION_BOOLEAN, false);
+
+    if (allow_compaction) {
+        if (createinfo->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
+            if (device->debug_mode) {
+                SDL_assert_release(!"Only bottom level acceleration structures may allow compaction!");
+            }
+            SDL_SetError("Only bottom level acceleration structures may allow compaction");
+            return NULL;
+        }
+        if (createinfo->allow_update) {
+            if (device->debug_mode) {
+                SDL_assert_release(!"An acceleration structure cannot both allow update and compaction!");
+            }
+            SDL_SetError("An acceleration structure cannot both allow update and compaction");
+            return NULL;
+        }
+    }
+
     if (createinfo->type == SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL) {
         CHECK_PARAM(createinfo->geometries == NULL || createinfo->num_geometries == 0) {
             SDL_InvalidParamError("geometries");
@@ -4120,6 +4161,122 @@ void SDL_BuildGPUAccelerationStructures(
         header->built = true;
         header->num_instances = build_infos[i].num_instances;
     }
+}
+
+Uint64 SDL_GetGPUAccelerationStructureSize(
+    SDL_GPUAccelerationStructure *acceleration_structure)
+{
+    if (acceleration_structure == NULL) {
+        return 0;
+    }
+    return ((const AccelerationStructureCommonHeader *)acceleration_structure)->storage_size;
+}
+
+Uint64 SDL_QueryGPUAccelerationStructureCompactedSize(
+    SDL_GPUDevice *device,
+    SDL_GPUAccelerationStructure *acceleration_structure)
+{
+    CHECK_DEVICE_MAGIC(device, 0);
+
+    CHECK_PARAM(acceleration_structure == NULL) {
+        SDL_InvalidParamError("acceleration_structure");
+        return 0;
+    }
+
+    const AccelerationStructureCommonHeader *header = (const AccelerationStructureCommonHeader *)acceleration_structure;
+    if (!header->allow_compaction) {
+        return 0;
+    }
+    if (header->compacted_size > 0) {
+        return header->compacted_size;
+    }
+    if (device->QueryAccelerationStructureCompactedSize == NULL) {
+        return 0;
+    }
+
+    return device->QueryAccelerationStructureCompactedSize(
+        device->driverData,
+        acceleration_structure);
+}
+
+bool SDL_CompactGPUAccelerationStructures(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUAccelerationStructure *const *sources,
+    SDL_GPUAccelerationStructure **destinations,
+    Uint32 num_compacts)
+{
+    CHECK_PARAM(command_buffer == NULL) {
+        SDL_InvalidParamError("command_buffer");
+        return false;
+    }
+    CHECK_PARAM(num_compacts > 0 && (sources == NULL || destinations == NULL)) {
+        SDL_InvalidParamError(sources == NULL ? "sources" : "destinations");
+        return false;
+    }
+
+    if (num_compacts > 0) {
+        SDL_memset(destinations, 0, sizeof(SDL_GPUAccelerationStructure *) * num_compacts);
+    }
+
+    if (COMMAND_BUFFER_DEVICE->CompactAccelerationStructures == NULL) {
+        SDL_Unsupported();
+        return false;
+    }
+
+    if (COMMAND_BUFFER_DEVICE->debug_mode) {
+        CHECK_COMMAND_BUFFER_RETURN_FALSE
+        CHECK_ANY_PASS_IN_PROGRESS("Cannot compact acceleration structures during a pass!", false)
+    }
+
+    if (num_compacts == 0) {
+        return true;
+    }
+
+    for (Uint32 i = 0; i < num_compacts; i += 1) {
+        if (sources[i] == NULL) {
+            if (COMMAND_BUFFER_DEVICE->debug_mode) {
+                SDL_assert_release(!"Cannot compact a NULL acceleration structure!");
+            }
+            SDL_InvalidParamError("sources");
+            return false;
+        }
+        const AccelerationStructureCommonHeader *header = (const AccelerationStructureCommonHeader *)sources[i];
+        if (header->type != SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL || !header->allow_compaction || !header->built) {
+            if (COMMAND_BUFFER_DEVICE->debug_mode) {
+                SDL_assert_release(!"Only a built compactable bottom level acceleration structure may be compacted!");
+            }
+            SDL_SetError("Only a built compactable bottom level acceleration structure may be compacted");
+            return false;
+        }
+        if (SDL_QueryGPUAccelerationStructureCompactedSize(COMMAND_BUFFER_DEVICE, sources[i]) == 0) {
+            if (COMMAND_BUFFER_DEVICE->debug_mode) {
+                SDL_assert_release(!"Compacted size is not ready yet; query SDL_QueryGPUAccelerationStructureCompactedSize first!");
+            }
+            SDL_SetError("Acceleration structure compacted size is not ready");
+            return false;
+        }
+    }
+
+    if (!COMMAND_BUFFER_DEVICE->CompactAccelerationStructures(
+            command_buffer,
+            sources,
+            destinations,
+            num_compacts)) {
+        SDL_memset(destinations, 0, sizeof(SDL_GPUAccelerationStructure *) * num_compacts);
+        return false;
+    }
+
+    for (Uint32 i = 0; i < num_compacts; i += 1) {
+        AccelerationStructureCommonHeader *dstHeader = (AccelerationStructureCommonHeader *)destinations[i];
+        const AccelerationStructureCommonHeader *srcHeader = (const AccelerationStructureCommonHeader *)sources[i];
+        dstHeader->type = SDL_GPU_ACCELERATIONSTRUCTURETYPE_BOTTOM_LEVEL;
+        dstHeader->num_geometries = srcHeader->num_geometries;
+        dstHeader->allow_update = false;
+        dstHeader->allow_compaction = false;
+        dstHeader->built = true;
+    }
+
+    return true;
 }
 
 void SDL_BindGPUComputeAccelerationStructures(

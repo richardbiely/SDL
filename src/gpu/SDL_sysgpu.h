@@ -152,7 +152,10 @@ typedef struct AccelerationStructureCommonHeader
     Uint32 max_instances;  // top level
     Uint32 num_instances;  // top level: what its last recorded build placed
     bool allow_update;
+    bool allow_compaction;
     bool built; // a build of it has been recorded
+    Uint64 storage_size;
+    Uint64 compacted_size;
 } AccelerationStructureCommonHeader;
 
 typedef struct BlitFragmentUniforms
@@ -773,6 +776,10 @@ struct SDL_GPUDevice
 
     SDL_PropertiesID (*GetDeviceProperties)(SDL_GPUDevice *device);
 
+    bool (*GetMemoryInfo)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUMemoryInfo *info);
+
     // Native interop; NULL when the backend does not expose its objects.
 
     void *(*GetCommandBufferNativeHandle)(SDL_GPUCommandBuffer *commandBuffer);
@@ -1245,6 +1252,16 @@ struct SDL_GPUDevice
         SDL_GPUCommandBuffer *commandBuffer,
         const SDL_GPUAccelerationStructureBuildInfo *buildInfos,
         Uint32 numBuilds);
+
+    Uint64 (*QueryAccelerationStructureCompactedSize)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUAccelerationStructure *accelerationStructure);
+
+    bool (*CompactAccelerationStructures)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUAccelerationStructure *const *sources,
+        SDL_GPUAccelerationStructure **destinations,
+        Uint32 numCompacts);
 
     void (*BindComputeAccelerationStructures)(
         SDL_GPUCommandBuffer *commandBuffer,

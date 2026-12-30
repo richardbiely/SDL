@@ -2083,6 +2083,23 @@ typedef struct SDL_GPUTilePipelineCreateInfo
 } SDL_GPUTilePipelineCreateInfo;
 
 /**
+ * A structure reporting a GPU device's memory capacity, driver budget and
+ * current usage.
+ *
+ * A CityZens extension of SDL GPU.
+ *
+ * \sa SDL_GetGPUMemoryInfo
+ */
+typedef struct SDL_GPUMemoryInfo
+{
+    Uint64 budget_bytes;        /**< Driver or OS recommended GPU working-set or local-heap budget in bytes, or 0 if unavailable. */
+    Uint64 current_usage_bytes; /**< Current process GPU allocation or local-heap usage in bytes, or 0 if unavailable. */
+    Uint64 device_local_bytes;  /**< Total device-local (or unified system) memory capacity in bytes, or 0 if unavailable. */
+    bool unified_memory;        /**< True when GPU and CPU share physical memory. */
+    bool budget_valid;          /**< True when budget_bytes and current_usage_bytes come from a live driver or OS budget query. */
+} SDL_GPUMemoryInfo;
+
+/**
  * Specifies what an acceleration structure holds.
  *
  * \sa SDL_CreateGPUAccelerationStructure
@@ -2820,8 +2837,36 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_GetGPUShaderFormats(SDL_GPUD
  * Such a device also binds arrays of textures (SDL_BindGPUComputeTextureArray)
  * and of storage buffers (SDL_BindGPUComputeStorageBufferArray), because what a
  * ray hits decides which of them its shader reads.
+ *
+ * `SDL_PROP_GPU_DEVICE_MEMORY_INFO_BOOLEAN`: true when SDL_GetGPUMemoryInfo()
+ * is implemented by the backend. The Metal, Vulkan and D3D12 backends set it.
+ *
+ * `SDL_PROP_GPU_DEVICE_ACCELERATION_STRUCTURE_COMPACTION_BOOLEAN`: true when
+ * bottom level acceleration structures may be created with
+ * SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_ALLOW_COMPACTION_BOOLEAN and
+ * compacted with SDL_CompactGPUAccelerationStructures(). The Metal, Vulkan and
+ * D3D12 backends set it whenever ray queries are available.
  */
 extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetGPUDeviceProperties(SDL_GPUDevice *device);
+
+/**
+ * Queries the GPU device's memory capacity, live driver budget and usage.
+ *
+ * On Metal this reads `recommendedMaxWorkingSetSize`, `currentAllocatedSize`
+ * and `hasUnifiedMemory`. On Vulkan this uses `VK_EXT_memory_budget` when
+ * available and falls back to device-local heap sizes. On Direct3D 12 this
+ * queries `IDXGIAdapter3::QueryVideoMemoryInfo` for the local segment.
+ *
+ * \param device a GPU context to query.
+ * \param info a struct filled with the memory information on success.
+ * \returns true on success or false on failure, call SDL_GetError() for more
+ *          information.
+ *
+ * \sa SDL_PROP_GPU_DEVICE_MEMORY_INFO_BOOLEAN
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetGPUMemoryInfo(
+    SDL_GPUDevice *device,
+    SDL_GPUMemoryInfo *info);
 
 /**
  * Get the backend command buffer that records an SDL command buffer.
@@ -2880,6 +2925,8 @@ extern SDL_DECLSPEC void * SDLCALL SDL_GetGPUTextureNativeHandle(
 #define SDL_PROP_GPU_DEVICE_FRAMEBUFFER_FETCH_BOOLEAN   "SDL.gpu.device.framebuffer_fetch"
 #define SDL_PROP_GPU_DEVICE_TILE_PIPELINES_BOOLEAN      "SDL.gpu.device.tile_pipelines"
 #define SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN         "SDL.gpu.device.ray_queries"
+#define SDL_PROP_GPU_DEVICE_MEMORY_INFO_BOOLEAN         "SDL.gpu.device.memory_info"
+#define SDL_PROP_GPU_DEVICE_ACCELERATION_STRUCTURE_COMPACTION_BOOLEAN "SDL.gpu.device.acceleration_structure_compaction"
 #define SDL_PROP_GPU_DEVICE_D3D12_PIPELINE_CACHE_HITS_NUMBER "SDL.gpu.device.d3d12.pipelinecache.hits"
 
 
@@ -5031,6 +5078,68 @@ extern SDL_DECLSPEC void SDLCALL SDL_DispatchGPUTilePipeline(
 extern SDL_DECLSPEC SDL_GPUAccelerationStructure * SDLCALL SDL_CreateGPUAccelerationStructure(
     SDL_GPUDevice *device,
     const SDL_GPUAccelerationStructureCreateInfo *createinfo);
+
+#define SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_ALLOW_COMPACTION_BOOLEAN "SDL.gpu.accelerationstructure.create.allow_compaction"
+
+/**
+ * Returns the GPU storage size in bytes currently allocated for an
+ * acceleration structure, or 0 if `acceleration_structure` is NULL.
+ *
+ * \param acceleration_structure an acceleration structure handle.
+ * \returns storage size in bytes.
+ *
+ * \sa SDL_CreateGPUAccelerationStructure
+ * \sa SDL_CompactGPUAccelerationStructures
+ */
+extern SDL_DECLSPEC Uint64 SDLCALL SDL_GetGPUAccelerationStructureSize(
+    SDL_GPUAccelerationStructure *acceleration_structure);
+
+/**
+ * Queries the compacted byte size of a bottom level acceleration structure
+ * created with
+ * SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_ALLOW_COMPACTION_BOOLEAN.
+ *
+ * Never blocks. Returns 0 until the build command buffer has completed and
+ * been retired (or when compaction was not requested). Once non-zero, the
+ * structure may be passed to SDL_CompactGPUAccelerationStructures().
+ *
+ * \param device a GPU context.
+ * \param acceleration_structure a built bottom level acceleration structure.
+ * \returns compacted size in bytes once ready, or 0 if not yet available.
+ *
+ * \sa SDL_CompactGPUAccelerationStructures
+ */
+extern SDL_DECLSPEC Uint64 SDLCALL SDL_QueryGPUAccelerationStructureCompactedSize(
+    SDL_GPUDevice *device,
+    SDL_GPUAccelerationStructure *acceleration_structure);
+
+/**
+ * Creates compacted copies of built bottom level acceleration structures and
+ * records their GPU copy-and-compact work on `command_buffer`.
+ *
+ * Each entry in `sources` must have returned a non-zero size from
+ * SDL_QueryGPUAccelerationStructureCompactedSize(). On success every entry in
+ * `destinations` receives a newly created, immutable acceleration structure
+ * usable by subsequent top level builds on the same command buffer, and the
+ * caller may immediately release the old uncompacted source structures. On
+ * failure no GPU commands are recorded and `destinations` is zero-filled.
+ *
+ * This must not be called inside of any pass.
+ *
+ * \param command_buffer a command buffer.
+ * \param sources an array of built compactable bottom level structures.
+ * \param destinations an output array receiving the compacted structures.
+ * \param num_compacts the number of structures to compact.
+ * \returns true on success or false on failure, call SDL_GetError() for more
+ *          information.
+ *
+ * \sa SDL_QueryGPUAccelerationStructureCompactedSize
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_CompactGPUAccelerationStructures(
+    SDL_GPUCommandBuffer *command_buffer,
+    SDL_GPUAccelerationStructure *const *sources,
+    SDL_GPUAccelerationStructure **destinations,
+    Uint32 num_compacts);
 
 /**
  * Frees the given acceleration structure as soon as it is safe to do so.

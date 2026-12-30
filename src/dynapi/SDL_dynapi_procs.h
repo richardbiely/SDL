@@ -1322,3 +1322,7 @@ SDL_DYNAPI_PROC(void,SDL_BindGPUComputeTextureArray,(SDL_GPUComputePass *a,SDL_G
 SDL_DYNAPI_PROC(void,SDL_BindGPUComputeStorageBufferArray,(SDL_GPUComputePass *a,SDL_GPUBuffer *const *b,Uint32 c),(a,b,c),)
 SDL_DYNAPI_PROC(void*,SDL_GetGPUCommandBufferNativeHandle,(SDL_GPUCommandBuffer *a),(a),return)
 SDL_DYNAPI_PROC(void*,SDL_GetGPUTextureNativeHandle,(SDL_GPUCommandBuffer *a,SDL_GPUTexture *b),(a,b),return)
+SDL_DYNAPI_PROC(Uint64,SDL_GetGPUAccelerationStructureSize,(SDL_GPUAccelerationStructure *a),(a),return)
+SDL_DYNAPI_PROC(Uint64,SDL_QueryGPUAccelerationStructureCompactedSize,(SDL_GPUDevice *a,SDL_GPUAccelerationStructure *b),(a,b),return)
+SDL_DYNAPI_PROC(bool,SDL_CompactGPUAccelerationStructures,(SDL_GPUCommandBuffer *a,SDL_GPUAccelerationStructure *const *b,SDL_GPUAccelerationStructure **c,Uint32 d),(a,b,c,d),return)
+SDL_DYNAPI_PROC(bool,SDL_GetGPUMemoryInfo,(SDL_GPUDevice *a,SDL_GPUMemoryInfo *b),(a,b),return)

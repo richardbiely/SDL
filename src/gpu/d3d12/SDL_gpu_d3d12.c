@@ -156,6 +156,7 @@ static const IID D3D_IID_IDXGIAdapter1 = { 0x29038f61, 0x3839, 0x4626, { 0x91, 0
 #if (defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
 static const IID D3D_IID_IDXGIDevice1 = { 0x77db970f, 0x6276, 0x48ba, { 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c } };
 #else
+static const IID D3D_IID_IDXGIAdapter3 = { 0x645967a4, 0x1392, 0x4310, { 0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd } };
 static const IID D3D_IID_IDXGIDevice = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
 #endif
 static const IID D3D_IID_IDXGISwapChain3 = { 0x94d99bdb, 0xf1f8, 0x4ab0, { 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1 } };
@@ -896,6 +897,8 @@ struct D3D12Renderer
     IDXGIInfoQueue *dxgiInfoQueue;
 #endif
     IDXGIAdapter1 *adapter;
+    Uint64 dedicatedVideoMemory;
+    Uint64 sharedSystemMemory;
     SDL_SharedObject *dxgi_dll;
     SDL_SharedObject *dxgidebug_dll;
 #endif
@@ -1048,6 +1051,11 @@ struct D3D12CommandBuffer
     D3D12TimestampWrite *timestampWrites;
     Uint32 timestampWriteCount;
     Uint32 timestampWriteCapacity;
+
+    // Acceleration Structure Compaction Size Queries
+    struct D3D12CompactionBatch **compactionBatches;
+    Uint32 compactionBatchCount;
+    Uint32 compactionBatchCapacity;
 
     // Presentation data
     D3D12PresentData *presentDatas;
@@ -1289,6 +1297,15 @@ struct D3D12BufferContainer
     char *debugName;
 };
 
+typedef struct D3D12CompactionBatch
+{
+    D3D12Buffer *readback;
+    Uint64 *sizes;
+    Uint32 count;
+    SDL_AtomicInt ready;
+    SDL_AtomicInt refs;
+} D3D12CompactionBatch;
+
 struct D3D12AccelerationStructure
 {
     AccelerationStructureCommonHeader header;
@@ -1307,6 +1324,10 @@ struct D3D12AccelerationStructure
     D3D12Buffer **bottomLevels;
     Uint32 bottomLevelCount;
     Uint32 bottomLevelCapacity;
+
+    // Bottom level (allow_compaction): batch holding compacted size once build finishes
+    D3D12CompactionBatch *compactionBatch;
+    Uint32 compactionSlot;
 };
 
 struct D3D12UniformBuffer
@@ -1421,6 +1442,17 @@ static void D3D12_INTERNAL_ReleaseStagingDescriptorHandle(
     }
 }
 
+static void D3D12_INTERNAL_ReleaseCompactionBatch(D3D12CompactionBatch *batch)
+{
+    if (batch == NULL) {
+        return;
+    }
+    if (SDL_AtomicDecRef(&batch->refs)) {
+        SDL_free(batch->sizes);
+        SDL_free(batch);
+    }
+}
+
 static void D3D12_INTERNAL_DestroyBuffer(
     D3D12Buffer *buffer)
 {
@@ -1447,6 +1479,10 @@ static void D3D12_INTERNAL_DestroyBuffer(
 
     D3D12AccelerationStructure *structure = buffer->accelerationStructure;
     if (structure != NULL) {
+        if (structure->compactionBatch != NULL) {
+            D3D12_INTERNAL_ReleaseCompactionBatch(structure->compactionBatch);
+            structure->compactionBatch = NULL;
+        }
         for (Uint32 i = 0; i < structure->bottomLevelCount; i += 1) {
             (void)SDL_AtomicDecRef(&structure->bottomLevels[i]->referenceCount);
         }
@@ -1714,6 +1750,7 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     SDL_free(commandBuffer->usedUniformBuffers);
     SDL_free(commandBuffer->textureDownloads);
     SDL_free(commandBuffer->timestampWrites);
+    SDL_free(commandBuffer->compactionBatches);
     SDL_free(commandBuffer->computeTextureArray);
     SDL_free(commandBuffer->computeStorageBufferArray);
     SDL_free(commandBuffer);
@@ -1983,6 +2020,47 @@ static SDL_PropertiesID D3D12_GetDeviceProperties(SDL_GPUDevice *device)
 {
     D3D12Renderer *renderer = (D3D12Renderer *)device->driverData;
     return renderer->props;
+}
+
+static bool D3D12_GetMemoryInfo(
+    SDL_GPURenderer *driverData,
+    SDL_GPUMemoryInfo *info)
+{
+    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+    info->unified_memory = renderer->UMA;
+
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    if (renderer->UMA) {
+        info->device_local_bytes = renderer->dedicatedVideoMemory + renderer->sharedSystemMemory;
+    } else {
+        info->device_local_bytes = renderer->dedicatedVideoMemory > 0 ? renderer->dedicatedVideoMemory : renderer->sharedSystemMemory;
+    }
+
+    if (renderer->adapter != NULL) {
+        IDXGIAdapter3 *adapter3 = NULL;
+        HRESULT res = IDXGIAdapter1_QueryInterface(
+            renderer->adapter,
+            D3D_GUID(D3D_IID_IDXGIAdapter3),
+            (void **)&adapter3);
+        if (SUCCEEDED(res) && adapter3 != NULL) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO memInfo;
+            SDL_zero(memInfo);
+            res = IDXGIAdapter3_QueryVideoMemoryInfo(
+                adapter3,
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                &memInfo);
+            IDXGIAdapter3_Release(adapter3);
+            if (SUCCEEDED(res)) {
+                info->budget_bytes = (Uint64)memInfo.Budget;
+                info->current_usage_bytes = (Uint64)memInfo.CurrentUsage;
+                info->budget_valid = (info->budget_bytes > 0);
+            }
+        }
+    }
+#endif
+
+    return true;
 }
 
 // Barriers
@@ -6712,6 +6790,9 @@ static void D3D12_INTERNAL_DescribeBuild(
     if (header->allow_update) {
         inputs->Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
     }
+    if (header->allow_compaction) {
+        inputs->Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    }
     inputs->NumDescs = numDescriptions;
     inputs->DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
 }
@@ -6723,6 +6804,10 @@ static void D3D12_ReleaseAccelerationStructure(
     D3D12Renderer *renderer = (D3D12Renderer *)driverData;
     D3D12AccelerationStructure *structure = (D3D12AccelerationStructure *)accelerationStructure;
 
+    if (structure->compactionBatch != NULL) {
+        D3D12_INTERNAL_ReleaseCompactionBatch(structure->compactionBatch);
+        structure->compactionBatch = NULL;
+    }
     if (structure->scratch != NULL) {
         D3D12_INTERNAL_ReleaseBufferContainer(renderer, structure->scratch);
     }
@@ -6748,6 +6833,9 @@ static SDL_GPUAccelerationStructure *D3D12_CreateAccelerationStructure(
     }
     structure->header.type = createinfo->type;
     structure->header.allow_update = createinfo->allow_update;
+    structure->header.allow_compaction = !isTopLevel && !createinfo->allow_update &&
+        createinfo->props != 0 &&
+        SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_ALLOW_COMPACTION_BOOLEAN, false);
 
     D3D12_RAYTRACING_GEOMETRY_DESC *geometries = NULL;
     if (isTopLevel) {
@@ -6806,6 +6894,7 @@ static SDL_GPUAccelerationStructure *D3D12_CreateAccelerationStructure(
         return NULL;
     }
     structure->storage->accelerationStructure = structure;
+    structure->header.storage_size = (Uint64)sizes.ResultDataMaxSizeInBytes;
 
     return (SDL_GPUAccelerationStructure *)structure;
 }
@@ -6873,10 +6962,11 @@ static D3D12_GPU_VIRTUAL_ADDRESS D3D12_INTERNAL_WriteInstances(
     return buffer->virtualAddress;
 }
 
-static void D3D12_INTERNAL_BuildAccelerationStructure(
+static bool D3D12_INTERNAL_BuildAccelerationStructure(
     D3D12CommandBuffer *commandBuffer,
     ID3D12GraphicsCommandList4 *commandList,
-    const SDL_GPUAccelerationStructureBuildInfo *info)
+    const SDL_GPUAccelerationStructureBuildInfo *info,
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *postbuildInfo)
 {
     D3D12Renderer *renderer = commandBuffer->renderer;
     D3D12AccelerationStructure *structure = (D3D12AccelerationStructure *)info->acceleration_structure;
@@ -6893,7 +6983,7 @@ static void D3D12_INTERNAL_BuildAccelerationStructure(
             NULL);
         if (structure->scratch == NULL) {
             SDL_LogError(SDL_LOG_CATEGORY_GPU, "Could not create acceleration structure scratch buffer");
-            return;
+            return false;
         }
     }
 
@@ -6927,7 +7017,11 @@ static void D3D12_INTERNAL_BuildAccelerationStructure(
             build.SourceAccelerationStructureData = structure->storage->virtualAddress;
         }
         build.ScratchAccelerationStructureData = structure->scratch->activeBuffer->virtualAddress;
-        ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(commandList, &build, 0, NULL);
+        ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(
+            commandList,
+            &build,
+            postbuildInfo != NULL ? 1 : 0,
+            postbuildInfo);
         D3D12_INTERNAL_TrackBuffer(commandBuffer, structure->storage);
         D3D12_INTERNAL_TrackBuffer(commandBuffer, structure->scratch->activeBuffer);
     } else {
@@ -6940,6 +7034,7 @@ static void D3D12_INTERNAL_BuildAccelerationStructure(
         structure->scratch = NULL;
     }
     SDL_free(geometries);
+    return ready;
 }
 
 // Accesses to acceleration structures and their scratch wait for each other as unordered ones do
@@ -6958,6 +7053,7 @@ static void D3D12_BuildAccelerationStructures(
     Uint32 numBuilds)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
     ID3D12GraphicsCommandList4 *commandList;
     HRESULT res;
 
@@ -6966,25 +7062,237 @@ static void D3D12_BuildAccelerationStructures(
         D3D_GUID(D3D_IID_ID3D12GraphicsCommandList4),
         (void **)&commandList);
     if (FAILED(res)) {
-        D3D12_INTERNAL_SetError(d3d12CommandBuffer->renderer, "Could not get ID3D12GraphicsCommandList4", res);
+        D3D12_INTERNAL_SetError(renderer, "Could not get ID3D12GraphicsCommandList4", res);
         return;
     }
 
     D3D12_INTERNAL_BeginPassTimestamps(d3d12CommandBuffer);
 
+    Uint32 compactCount = 0;
+    for (Uint32 i = 0; i < numBuilds; i += 1) {
+        const D3D12AccelerationStructure *structure = (const D3D12AccelerationStructure *)buildInfos[i].acceleration_structure;
+        if (structure->header.allow_compaction) {
+            compactCount += 1;
+        }
+    }
+
+    D3D12Buffer *postbuildUav = NULL;
+    D3D12CompactionBatch *compactionBatch = NULL;
+    if (compactCount > 0) {
+        const Uint32 bytes = compactCount * (Uint32)sizeof(Uint64);
+        postbuildUav = D3D12_INTERNAL_CreateBuffer(
+            renderer,
+            D3D12_BUFFERUSAGE_ACCELERATION_STRUCTURE_SCRATCH,
+            bytes,
+            D3D12_BUFFER_TYPE_GPU,
+            NULL);
+        D3D12Buffer *readback = postbuildUav != NULL
+            ? D3D12_INTERNAL_CreateBuffer(renderer, 0, bytes, D3D12_BUFFER_TYPE_DOWNLOAD, NULL)
+            : NULL;
+        if (postbuildUav != NULL && readback != NULL) {
+            compactionBatch = (D3D12CompactionBatch *)SDL_calloc(1, sizeof(D3D12CompactionBatch));
+            if (compactionBatch != NULL) {
+                compactionBatch->sizes = (Uint64 *)SDL_calloc(compactCount, sizeof(Uint64));
+                if (compactionBatch->sizes != NULL) {
+                    compactionBatch->readback = readback;
+                    compactionBatch->count = compactCount;
+                    SDL_SetAtomicInt(&compactionBatch->refs, 1);
+                    EXPAND_ARRAY_IF_NEEDED(
+                        d3d12CommandBuffer->compactionBatches,
+                        D3D12CompactionBatch *,
+                        d3d12CommandBuffer->compactionBatchCount + 1,
+                        d3d12CommandBuffer->compactionBatchCapacity,
+                        SDL_max(d3d12CommandBuffer->compactionBatchCapacity * 2, 4));
+                    d3d12CommandBuffer->compactionBatches[d3d12CommandBuffer->compactionBatchCount] = compactionBatch;
+                    d3d12CommandBuffer->compactionBatchCount += 1;
+
+                    D3D12_INTERNAL_ResourceBarrier(
+                        d3d12CommandBuffer,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        postbuildUav->handle,
+                        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        false);
+                    D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, postbuildUav);
+                } else {
+                    SDL_free(compactionBatch);
+                    compactionBatch = NULL;
+                }
+            }
+        }
+        if (compactionBatch == NULL) {
+            if (readback != NULL) {
+                D3D12_INTERNAL_ReleaseBuffer(renderer, readback);
+            }
+            if (postbuildUav != NULL) {
+                D3D12_INTERNAL_ReleaseBuffer(renderer, postbuildUav);
+                postbuildUav = NULL;
+            }
+        }
+    }
+
     // Structures are built in place: earlier traces finish first
     D3D12_INTERNAL_AccelerationStructureBarrier(d3d12CommandBuffer);
 
+    Uint32 compactSlot = 0;
     for (Uint32 i = 0; i < numBuilds; i += 1) {
-        D3D12_INTERNAL_BuildAccelerationStructure(d3d12CommandBuffer, commandList, &buildInfos[i]);
+        D3D12AccelerationStructure *structure = (D3D12AccelerationStructure *)buildInfos[i].acceleration_structure;
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC postbuildDesc;
+        const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *postbuildPtr = NULL;
+        if (structure->header.allow_compaction) {
+            if (structure->compactionBatch != NULL) {
+                D3D12_INTERNAL_ReleaseCompactionBatch(structure->compactionBatch);
+                structure->compactionBatch = NULL;
+            }
+            structure->header.compacted_size = 0;
+            if (compactionBatch != NULL) {
+                postbuildDesc.DestBuffer = postbuildUav->virtualAddress + (UINT64)compactSlot * sizeof(Uint64);
+                postbuildDesc.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
+                postbuildPtr = &postbuildDesc;
+            }
+        }
+        const bool built = D3D12_INTERNAL_BuildAccelerationStructure(d3d12CommandBuffer, commandList, &buildInfos[i], postbuildPtr);
+        if (built && postbuildPtr != NULL) {
+            (void)SDL_AtomicIncRef(&compactionBatch->refs);
+            structure->compactionBatch = compactionBatch;
+            structure->compactionSlot = compactSlot;
+            compactSlot += 1;
+        }
+    }
+    if (compactionBatch != NULL) {
+        compactionBatch->count = compactSlot;
     }
 
-    // Later builds and traces see the results
+    // Later builds, postbuild copy and traces see the results
+    D3D12_INTERNAL_AccelerationStructureBarrier(d3d12CommandBuffer);
+
+    if (compactionBatch != NULL && postbuildUav != NULL) {
+        if (compactSlot > 0) {
+            D3D12_INTERNAL_ResourceBarrier(
+                d3d12CommandBuffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                postbuildUav->handle,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                false);
+            ID3D12GraphicsCommandList_CopyBufferRegion(
+                d3d12CommandBuffer->graphicsCommandList,
+                compactionBatch->readback->handle,
+                0,
+                postbuildUav->handle,
+                0,
+                (UINT64)compactSlot * sizeof(Uint64));
+            D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, compactionBatch->readback);
+        }
+        D3D12_INTERNAL_ReleaseBuffer(renderer, postbuildUav);
+    }
+
+    D3D12_INTERNAL_EndPassTimestamps(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList4_Release(commandList);
+}
+
+static Uint64 D3D12_QueryAccelerationStructureCompactedSize(
+    SDL_GPURenderer *driverData,
+    SDL_GPUAccelerationStructure *accelerationStructure)
+{
+    (void)driverData;
+    D3D12AccelerationStructure *structure = (D3D12AccelerationStructure *)accelerationStructure;
+    if (structure->header.compacted_size > 0) {
+        return structure->header.compacted_size;
+    }
+    D3D12CompactionBatch *batch = structure->compactionBatch;
+    if (batch == NULL || !SDL_GetAtomicInt(&batch->ready)) {
+        return 0;
+    }
+    structure->header.compacted_size = batch->sizes[structure->compactionSlot];
+    structure->compactionBatch = NULL;
+    D3D12_INTERNAL_ReleaseCompactionBatch(batch);
+    return structure->header.compacted_size;
+}
+
+static bool D3D12_CompactAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *const *sources,
+    SDL_GPUAccelerationStructure **destinations,
+    Uint32 numCompacts)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
+    ID3D12GraphicsCommandList4 *commandList;
+    HRESULT res;
+
+    res = ID3D12GraphicsCommandList_QueryInterface(
+        d3d12CommandBuffer->graphicsCommandList,
+        D3D_GUID(D3D_IID_ID3D12GraphicsCommandList4),
+        (void **)&commandList);
+    if (FAILED(res)) {
+        D3D12_INTERNAL_SetError(renderer, "Could not get ID3D12GraphicsCommandList4", res);
+        return false;
+    }
+
+    for (Uint32 i = 0; i < numCompacts; i += 1) {
+        const D3D12AccelerationStructure *src = (const D3D12AccelerationStructure *)sources[i];
+        const Uint64 compactedSize = src->header.compacted_size;
+        if (compactedSize == 0 || compactedSize > SDL_MAX_UINT32) {
+            for (Uint32 j = 0; j < i; j += 1) {
+                D3D12_ReleaseAccelerationStructure((SDL_GPURenderer *)renderer, destinations[j]);
+                destinations[j] = NULL;
+            }
+            ID3D12GraphicsCommandList4_Release(commandList);
+            SET_STRING_ERROR_AND_RETURN("Compacted acceleration structure size out of range", false);
+        }
+        D3D12AccelerationStructure *dst = (D3D12AccelerationStructure *)SDL_calloc(1, sizeof(D3D12AccelerationStructure));
+        if (dst == NULL) {
+            for (Uint32 j = 0; j < i; j += 1) {
+                D3D12_ReleaseAccelerationStructure((SDL_GPURenderer *)renderer, destinations[j]);
+                destinations[j] = NULL;
+            }
+            ID3D12GraphicsCommandList4_Release(commandList);
+            return false;
+        }
+        dst->storage = D3D12_INTERNAL_CreateBuffer(
+            renderer,
+            D3D12_BUFFERUSAGE_ACCELERATION_STRUCTURE,
+            (Uint32)compactedSize,
+            D3D12_BUFFER_TYPE_GPU,
+            NULL);
+        if (dst->storage == NULL) {
+            SDL_free(dst);
+            for (Uint32 j = 0; j < i; j += 1) {
+                D3D12_ReleaseAccelerationStructure((SDL_GPURenderer *)renderer, destinations[j]);
+                destinations[j] = NULL;
+            }
+            ID3D12GraphicsCommandList4_Release(commandList);
+            return false;
+        }
+        dst->storage->accelerationStructure = dst;
+        dst->header.storage_size = compactedSize;
+        destinations[i] = (SDL_GPUAccelerationStructure *)dst;
+    }
+
+    D3D12_INTERNAL_BeginPassTimestamps(d3d12CommandBuffer);
+
+    D3D12_INTERNAL_AccelerationStructureBarrier(d3d12CommandBuffer);
+
+    for (Uint32 i = 0; i < numCompacts; i += 1) {
+        D3D12AccelerationStructure *src = (D3D12AccelerationStructure *)sources[i];
+        D3D12AccelerationStructure *dst = (D3D12AccelerationStructure *)destinations[i];
+        ID3D12GraphicsCommandList4_CopyRaytracingAccelerationStructure(
+            commandList,
+            dst->storage->virtualAddress,
+            src->storage->virtualAddress,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+        D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, src->storage);
+        D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, dst->storage);
+    }
+
     D3D12_INTERNAL_AccelerationStructureBarrier(d3d12CommandBuffer);
 
     D3D12_INTERNAL_EndPassTimestamps(d3d12CommandBuffer);
 
     ID3D12GraphicsCommandList4_Release(commandList);
+    return true;
 }
 
 static void D3D12_BindComputeAccelerationStructures(
@@ -9026,6 +9334,31 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     commandBuffer->pendingTimestampWrite.pool = NULL;
     commandBuffer->activeTimestampWrite.pool = NULL;
 
+    // Acceleration structure compaction readbacks of a completed command buffer are now readable
+    for (i = 0; i < commandBuffer->compactionBatchCount; i += 1) {
+        D3D12CompactionBatch *batch = commandBuffer->compactionBatches[i];
+        if (!cancel && batch->readback != NULL && batch->count > 0) {
+            D3D12_RANGE readRange;
+            readRange.Begin = 0;
+            readRange.End = (SIZE_T)batch->count * sizeof(Uint64);
+            void *mapped = NULL;
+            if (SUCCEEDED(ID3D12Resource_Map(batch->readback->handle, 0, &readRange, &mapped)) && mapped != NULL) {
+                SDL_memcpy(batch->sizes, mapped, batch->count * sizeof(Uint64));
+                D3D12_RANGE writtenRange;
+                writtenRange.Begin = 0;
+                writtenRange.End = 0;
+                ID3D12Resource_Unmap(batch->readback->handle, 0, &writtenRange);
+                SDL_SetAtomicInt(&batch->ready, 1);
+            }
+        }
+        if (batch->readback != NULL) {
+            D3D12_INTERNAL_ReleaseBuffer(renderer, batch->readback);
+            batch->readback = NULL;
+        }
+        D3D12_INTERNAL_ReleaseCompactionBatch(batch);
+    }
+    commandBuffer->compactionBatchCount = 0;
+
     res = ID3D12CommandAllocator_Reset(commandBuffer->commandAllocator);
     if (SUCCEEDED(res)) {
         if (commandBuffer->graphicsCommandList) {
@@ -10361,6 +10694,8 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
         D3D12_INTERNAL_DestroyRenderer(renderer);
         CHECK_D3D12_ERROR_AND_RETURN("Could not get adapter description", NULL);
     }
+    renderer->dedicatedVideoMemory = (Uint64)adapterDesc.DedicatedVideoMemory;
+    renderer->sharedSystemMemory = (Uint64)adapterDesc.SharedSystemMemory;
     res = IDXGIAdapter1_CheckInterfaceSupport(renderer->adapter, D3D_GUID(D3D_IID_IDXGIDevice), &umdVersion);
     if (FAILED(res)) {
         D3D12_INTERNAL_DestroyRenderer(renderer);
@@ -10876,6 +11211,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
     }
 
     ASSIGN_DRIVER(D3D12)
+    result->GetMemoryInfo = D3D12_GetMemoryInfo;
     result->CreateTimestampQueryPool = D3D12_CreateTimestampQueryPool;
     result->ReleaseTimestampQueryPool = D3D12_ReleaseTimestampQueryPool;
     result->WritePassTimestamps = D3D12_WritePassTimestamps;
@@ -10885,6 +11221,8 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
         result->CreateAccelerationStructure = D3D12_CreateAccelerationStructure;
         result->ReleaseAccelerationStructure = D3D12_ReleaseAccelerationStructure;
         result->BuildAccelerationStructures = D3D12_BuildAccelerationStructures;
+        result->QueryAccelerationStructureCompactedSize = D3D12_QueryAccelerationStructureCompactedSize;
+        result->CompactAccelerationStructures = D3D12_CompactAccelerationStructures;
         result->BindComputeAccelerationStructures = D3D12_BindComputeAccelerationStructures;
         result->BindComputeTextureArray = D3D12_BindComputeTextureArray;
         result->BindComputeStorageBufferArray = D3D12_BindComputeStorageBufferArray;
@@ -10893,6 +11231,12 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
     D3D12_INTERNAL_OpenPipelineLibrary(renderer, props);
 #endif
     SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN, renderer->rayQueryDevice != NULL);
+#if (defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_MEMORY_INFO_BOOLEAN, false);
+#else
+    SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_MEMORY_INFO_BOOLEAN, true);
+#endif
+    SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_ACCELERATION_STRUCTURE_COMPACTION_BOOLEAN, renderer->rayQueryDevice != NULL);
     result->driverData = (SDL_GPURenderer *)renderer;
     result->shader_formats = shaderFormats;
     result->debug_mode = debugMode;

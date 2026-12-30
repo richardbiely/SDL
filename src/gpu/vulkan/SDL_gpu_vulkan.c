@@ -61,6 +61,8 @@ typedef struct VulkanExtensions
     Uint8 MSFT_layered_driver;
     // Only required for decoding HDR ASTC textures
     Uint8 EXT_texture_compression_astc_hdr;
+    // Optional memory budget queries
+    Uint8 EXT_memory_budget;
     // Only required for ray queries, and cleared unless the device was asked for them
     Uint8 KHR_acceleration_structure;
     Uint8 KHR_ray_query;
@@ -566,6 +568,15 @@ struct VulkanBufferContainer
     char *debugName;
 };
 
+typedef struct VulkanCompactionBatch
+{
+    VkQueryPool pool;
+    Uint64 *sizes;
+    Uint32 count;
+    SDL_AtomicInt ready;
+    SDL_AtomicInt refs;
+} VulkanCompactionBatch;
+
 struct VulkanAccelerationStructure
 {
     AccelerationStructureCommonHeader header;
@@ -586,6 +597,10 @@ struct VulkanAccelerationStructure
     VulkanBuffer **bottomLevels;
     Uint32 bottomLevelCount;
     Uint32 bottomLevelCapacity;
+
+    // Bottom level (allow_compaction): batch holding compacted size once build finishes
+    VulkanCompactionBatch *compactionBatch;
+    Uint32 compactionSlot;
 };
 
 // Renderer Structure
@@ -1030,6 +1045,11 @@ typedef struct VulkanCommandBuffer
     Uint32 timestampWriteCount;
     Uint32 timestampWriteCapacity;
 
+    // Acceleration Structure Compaction Size Queries
+    VulkanCompactionBatch **compactionBatches;
+    Uint32 compactionBatchCount;
+    Uint32 compactionBatchCapacity;
+
     VulkanPresentData *presentDatas;
     Uint32 presentDataCount;
     Uint32 presentDataCapacity;
@@ -1246,6 +1266,7 @@ struct VulkanRenderer
     Uint32 allowedFramesInFlight;
 
     VulkanExtensions supports;
+    Uint32 instanceApiVersion;
     bool supportsDebugUtils;
     bool supportsColorspace;
     bool supportsPhysicalDeviceProperties2;
@@ -3310,12 +3331,27 @@ static void VULKAN_INTERNAL_DestroyTexture(
     SDL_free(texture);
 }
 
+static void VULKAN_INTERNAL_ReleaseCompactionBatch(VulkanCompactionBatch *batch)
+{
+    if (batch == NULL) {
+        return;
+    }
+    if (SDL_AtomicDecRef(&batch->refs)) {
+        SDL_free(batch->sizes);
+        SDL_free(batch);
+    }
+}
+
 static void VULKAN_INTERNAL_DestroyBuffer(
     VulkanRenderer *renderer,
     VulkanBuffer *buffer)
 {
     VulkanAccelerationStructure *structure = buffer->accelerationStructure;
     if (structure != NULL) {
+        if (structure->compactionBatch != NULL) {
+            VULKAN_INTERNAL_ReleaseCompactionBatch(structure->compactionBatch);
+            structure->compactionBatch = NULL;
+        }
         renderer->vkDestroyAccelerationStructureKHR(
             renderer->logicalDevice,
             structure->handle,
@@ -3377,6 +3413,7 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
         GPUResourceSet_Destroy(&commandBuffer->usedFramebufferSet);
         SDL_free(commandBuffer->usedUniformBuffers);
         SDL_free(commandBuffer->timestampWrites);
+        SDL_free(commandBuffer->compactionBatches);
 
         SDL_free(commandBuffer);
     }
@@ -5531,6 +5568,66 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
 {
     VulkanRenderer *renderer = (VulkanRenderer *)device->driverData;
     return renderer->props;
+}
+
+static bool VULKAN_GetMemoryInfo(
+    SDL_GPURenderer *driverData,
+    SDL_GPUMemoryInfo *info)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    Uint64 deviceLocal = 0;
+    Uint64 budget = 0;
+    Uint64 usage = 0;
+    bool budgetValid = false;
+
+    const bool hasCoreMemProps2 =
+        renderer->instanceApiVersion >= VK_API_VERSION_1_1 &&
+        renderer->physicalDeviceProperties.properties.apiVersion >= VK_API_VERSION_1_1 &&
+        renderer->vkGetPhysicalDeviceMemoryProperties2 != NULL;
+    const bool hasKhrMemProps2 =
+        renderer->supportsPhysicalDeviceProperties2 &&
+        renderer->vkGetPhysicalDeviceMemoryProperties2KHR != NULL;
+
+    if (renderer->supports.EXT_memory_budget && (hasCoreMemProps2 || hasKhrMemProps2)) {
+        VkPhysicalDeviceMemoryProperties2 memProps2;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budgetProps;
+        SDL_zero(memProps2);
+        SDL_zero(budgetProps);
+        memProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        memProps2.pNext = &budgetProps;
+        budgetProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+
+        if (hasCoreMemProps2) {
+            renderer->vkGetPhysicalDeviceMemoryProperties2(renderer->physicalDevice, &memProps2);
+        } else {
+            renderer->vkGetPhysicalDeviceMemoryProperties2KHR(renderer->physicalDevice, &memProps2);
+        }
+
+        for (Uint32 i = 0; i < memProps2.memoryProperties.memoryHeapCount; i += 1) {
+            const VkMemoryHeap *heap = &memProps2.memoryProperties.memoryHeaps[i];
+            if (heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                deviceLocal += (Uint64)heap->size;
+                budget += (Uint64)budgetProps.heapBudget[i];
+                usage += (Uint64)budgetProps.heapUsage[i];
+            }
+        }
+        budgetValid = (budget > 0);
+    } else {
+        for (Uint32 i = 0; i < renderer->memoryProperties.memoryHeapCount; i += 1) {
+            const VkMemoryHeap *heap = &renderer->memoryProperties.memoryHeaps[i];
+            if (heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                deviceLocal += (Uint64)heap->size;
+            }
+        }
+    }
+
+    info->device_local_bytes = deviceLocal;
+    info->budget_bytes = budgetValid ? budget : 0;
+    info->current_usage_bytes = budgetValid ? usage : 0;
+    info->budget_valid = budgetValid;
+    info->unified_memory =
+        (renderer->physicalDeviceProperties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+    return true;
 }
 
 static DescriptorSetCache *VULKAN_INTERNAL_AcquireDescriptorSetCache(
@@ -9501,6 +9598,9 @@ static void VULKAN_INTERNAL_DescribeBuild(
     if (header->allow_update) {
         build->flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
     }
+    if (header->allow_compaction) {
+        build->flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    }
     build->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     build->geometryCount = numGeometries;
     build->pGeometries = geometries;
@@ -9513,6 +9613,10 @@ static void VULKAN_ReleaseAccelerationStructure(
     VulkanRenderer *renderer = (VulkanRenderer *)driverData;
     VulkanAccelerationStructure *structure = (VulkanAccelerationStructure *)accelerationStructure;
 
+    if (structure->compactionBatch != NULL) {
+        VULKAN_INTERNAL_ReleaseCompactionBatch(structure->compactionBatch);
+        structure->compactionBatch = NULL;
+    }
     if (structure->scratch != NULL) {
         VULKAN_INTERNAL_ReleaseBufferContainer(renderer, structure->scratch);
     }
@@ -9539,6 +9643,9 @@ static SDL_GPUAccelerationStructure *VULKAN_CreateAccelerationStructure(
     VulkanAccelerationStructure *structure = SDL_calloc(1, sizeof(VulkanAccelerationStructure));
     structure->header.type = createinfo->type;
     structure->header.allow_update = createinfo->allow_update;
+    structure->header.allow_compaction = !isTopLevel && !createinfo->allow_update &&
+        createinfo->props != 0 &&
+        SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_ALLOW_COMPACTION_BOOLEAN, false);
 
     VkAccelerationStructureGeometryKHR *geometries = SDL_calloc(numGeometries, sizeof(VkAccelerationStructureGeometryKHR));
     Uint32 *primitiveCounts = SDL_calloc(numGeometries, sizeof(Uint32));
@@ -9626,6 +9733,7 @@ static SDL_GPUAccelerationStructure *VULKAN_CreateAccelerationStructure(
     addressInfo.pNext = NULL;
     addressInfo.accelerationStructure = structure->handle;
     structure->address = renderer->vkGetAccelerationStructureDeviceAddressKHR(renderer->logicalDevice, &addressInfo);
+    structure->header.storage_size = (Uint64)sizes.accelerationStructureSize;
 
     return (SDL_GPUAccelerationStructure *)structure;
 }
@@ -9723,7 +9831,7 @@ static void VULKAN_INTERNAL_AccelerationStructureBarrier(
         NULL);
 }
 
-static void VULKAN_INTERNAL_BuildAccelerationStructure(
+static bool VULKAN_INTERNAL_BuildAccelerationStructure(
     VulkanRenderer *renderer,
     VulkanCommandBuffer *commandBuffer,
     const SDL_GPUAccelerationStructureBuildInfo *info)
@@ -9743,14 +9851,14 @@ static void VULKAN_INTERNAL_BuildAccelerationStructure(
             NULL);
         if (structure->scratch == NULL) {
             SDL_LogError(SDL_LOG_CATEGORY_GPU, "Could not create acceleration structure scratch buffer");
-            return;
+            return false;
         }
     }
 
     VkAccelerationStructureGeometryKHR *geometries = SDL_calloc(numGeometries, sizeof(VkAccelerationStructureGeometryKHR));
     VkAccelerationStructureBuildRangeInfoKHR *ranges = SDL_calloc(numGeometries, sizeof(VkAccelerationStructureBuildRangeInfoKHR));
-    bool ready = true;
-    if (isTopLevel) {
+    bool ready = (geometries != NULL && ranges != NULL);
+    if (ready && isTopLevel) {
         const VkDeviceAddress instances = VULKAN_INTERNAL_WriteInstances(
             renderer,
             commandBuffer,
@@ -9760,7 +9868,7 @@ static void VULKAN_INTERNAL_BuildAccelerationStructure(
         ready = instances != 0;
         VULKAN_INTERNAL_DescribeInstances(instances, &geometries[0]);
         ranges[0].primitiveCount = info->num_instances;
-    } else {
+    } else if (ready) {
         for (Uint32 i = 0; i < numGeometries; i += 1) {
             VULKAN_INTERNAL_DescribeTriangles(renderer, &info->geometries[i], true, &geometries[i]);
             ranges[i].primitiveCount = info->geometries[i].num_triangles;
@@ -9800,6 +9908,7 @@ static void VULKAN_INTERNAL_BuildAccelerationStructure(
     }
     SDL_free(geometries);
     SDL_free(ranges);
+    return ready;
 }
 
 static void VULKAN_BuildAccelerationStructures(
@@ -9812,6 +9921,58 @@ static void VULKAN_BuildAccelerationStructures(
 
     VULKAN_INTERNAL_BeginPassTimestamps(vulkanCommandBuffer);
 
+    Uint32 compactCount = 0;
+    for (Uint32 i = 0; i < numBuilds; i += 1) {
+        const VulkanAccelerationStructure *structure = (const VulkanAccelerationStructure *)buildInfos[i].acceleration_structure;
+        if (structure->header.allow_compaction) {
+            compactCount += 1;
+        }
+    }
+
+    VulkanCompactionBatch *compactionBatch = NULL;
+    VkAccelerationStructureKHR *compactHandles = NULL;
+    if (compactCount > 0 && renderer->vkCmdWriteAccelerationStructuresPropertiesKHR != NULL) {
+        VkQueryPoolCreateInfo poolInfo;
+        SDL_zero(poolInfo);
+        poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        poolInfo.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        poolInfo.queryCount = compactCount;
+        VkQueryPool pool = VK_NULL_HANDLE;
+        if (renderer->vkCreateQueryPool(renderer->logicalDevice, &poolInfo, NULL, &pool) == VK_SUCCESS) {
+            compactionBatch = SDL_calloc(1, sizeof(VulkanCompactionBatch));
+            compactHandles = SDL_calloc(compactCount, sizeof(VkAccelerationStructureKHR));
+            if (compactionBatch != NULL && compactHandles != NULL) {
+                compactionBatch->sizes = SDL_calloc(compactCount, sizeof(Uint64));
+                if (compactionBatch->sizes != NULL) {
+                    compactionBatch->pool = pool;
+                    compactionBatch->count = compactCount;
+                    SDL_SetAtomicInt(&compactionBatch->refs, 1);
+                    EXPAND_ARRAY_IF_NEEDED(
+                        vulkanCommandBuffer->compactionBatches,
+                        VulkanCompactionBatch *,
+                        vulkanCommandBuffer->compactionBatchCount + 1,
+                        vulkanCommandBuffer->compactionBatchCapacity,
+                        SDL_max(vulkanCommandBuffer->compactionBatchCapacity * 2, 4));
+                    vulkanCommandBuffer->compactionBatches[vulkanCommandBuffer->compactionBatchCount] = compactionBatch;
+                    vulkanCommandBuffer->compactionBatchCount += 1;
+                    renderer->vkCmdResetQueryPool(vulkanCommandBuffer->commandBuffer, pool, 0, compactCount);
+                } else {
+                    SDL_free(compactionBatch);
+                    SDL_free(compactHandles);
+                    compactionBatch = NULL;
+                    compactHandles = NULL;
+                    renderer->vkDestroyQueryPool(renderer->logicalDevice, pool, NULL);
+                }
+            } else {
+                SDL_free(compactionBatch);
+                SDL_free(compactHandles);
+                compactionBatch = NULL;
+                compactHandles = NULL;
+                renderer->vkDestroyQueryPool(renderer->logicalDevice, pool, NULL);
+            }
+        }
+    }
+
     // Structures are built in place: earlier traces finish first
     VULKAN_INTERNAL_AccelerationStructureBarrier(
         renderer,
@@ -9820,11 +9981,168 @@ static void VULKAN_BuildAccelerationStructures(
         0,
         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
 
+    Uint32 compactSlot = 0;
     for (Uint32 i = 0; i < numBuilds; i += 1) {
-        VULKAN_INTERNAL_BuildAccelerationStructure(renderer, vulkanCommandBuffer, &buildInfos[i]);
+        const bool built = VULKAN_INTERNAL_BuildAccelerationStructure(renderer, vulkanCommandBuffer, &buildInfos[i]);
+        VulkanAccelerationStructure *structure = (VulkanAccelerationStructure *)buildInfos[i].acceleration_structure;
+        if (structure->header.allow_compaction) {
+            if (structure->compactionBatch != NULL) {
+                VULKAN_INTERNAL_ReleaseCompactionBatch(structure->compactionBatch);
+                structure->compactionBatch = NULL;
+            }
+            structure->header.compacted_size = 0;
+            if (built && compactionBatch != NULL) {
+                (void)SDL_AtomicIncRef(&compactionBatch->refs);
+                structure->compactionBatch = compactionBatch;
+                structure->compactionSlot = compactSlot;
+                compactHandles[compactSlot] = structure->handle;
+                compactSlot += 1;
+            }
+        }
+    }
+    if (compactionBatch != NULL) {
+        compactionBatch->count = compactSlot;
     }
 
-    // Later builds and traces see the results
+    // Later builds, property queries and traces see the results
+    VULKAN_INTERNAL_AccelerationStructureBarrier(
+        renderer,
+        vulkanCommandBuffer,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+    if (compactionBatch != NULL && compactSlot > 0) {
+        renderer->vkCmdWriteAccelerationStructuresPropertiesKHR(
+            vulkanCommandBuffer->commandBuffer,
+            compactSlot,
+            compactHandles,
+            VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+            compactionBatch->pool,
+            0);
+    }
+    SDL_free(compactHandles);
+
+    VULKAN_INTERNAL_EndPassTimestamps(vulkanCommandBuffer);
+}
+
+static Uint64 VULKAN_QueryAccelerationStructureCompactedSize(
+    SDL_GPURenderer *driverData,
+    SDL_GPUAccelerationStructure *accelerationStructure)
+{
+    (void)driverData;
+    VulkanAccelerationStructure *structure = (VulkanAccelerationStructure *)accelerationStructure;
+    if (structure->header.compacted_size > 0) {
+        return structure->header.compacted_size;
+    }
+    VulkanCompactionBatch *batch = structure->compactionBatch;
+    if (batch == NULL || !SDL_GetAtomicInt(&batch->ready)) {
+        return 0;
+    }
+    structure->header.compacted_size = batch->sizes[structure->compactionSlot];
+    structure->compactionBatch = NULL;
+    VULKAN_INTERNAL_ReleaseCompactionBatch(batch);
+    return structure->header.compacted_size;
+}
+
+static bool VULKAN_CompactAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *const *sources,
+    SDL_GPUAccelerationStructure **destinations,
+    Uint32 numCompacts)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+
+    for (Uint32 i = 0; i < numCompacts; i += 1) {
+        const VulkanAccelerationStructure *src = (const VulkanAccelerationStructure *)sources[i];
+        const VkDeviceSize compactedSize = (VkDeviceSize)src->header.compacted_size;
+        VulkanAccelerationStructure *dst = SDL_calloc(1, sizeof(VulkanAccelerationStructure));
+        if (dst == NULL) {
+            for (Uint32 j = 0; j < i; j += 1) {
+                VULKAN_ReleaseAccelerationStructure((SDL_GPURenderer *)renderer, destinations[j]);
+                destinations[j] = NULL;
+            }
+            return false;
+        }
+
+        SDL_LockMutex(renderer->allocatorLock);
+        dst->storage = VULKAN_INTERNAL_CreateBuffer(
+            renderer,
+            compactedSize,
+            VULKAN_BUFFERUSAGE_ACCELERATION_STRUCTURE,
+            VULKAN_BUFFER_TYPE_GPU,
+            false,
+            NULL);
+        if (dst->storage != NULL) {
+            dst->storage->usedRegion->pinned = true;
+            dst->storage->usedRegion->allocation->pinnedRegionCount += 1;
+        }
+        SDL_UnlockMutex(renderer->allocatorLock);
+
+        if (dst->storage == NULL) {
+            SDL_free(dst);
+            for (Uint32 j = 0; j < i; j += 1) {
+                VULKAN_ReleaseAccelerationStructure((SDL_GPURenderer *)renderer, destinations[j]);
+                destinations[j] = NULL;
+            }
+            return false;
+        }
+
+        VkAccelerationStructureCreateInfoKHR handleInfo;
+        SDL_zero(handleInfo);
+        handleInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+        handleInfo.buffer = dst->storage->buffer;
+        handleInfo.size = compactedSize;
+        handleInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        VkResult vulkanResult = renderer->vkCreateAccelerationStructureKHR(
+            renderer->logicalDevice,
+            &handleInfo,
+            NULL,
+            &dst->handle);
+        if (vulkanResult != VK_SUCCESS) {
+            VULKAN_INTERNAL_ReleaseBuffer(renderer, dst->storage);
+            SDL_free(dst);
+            for (Uint32 j = 0; j < i; j += 1) {
+                VULKAN_ReleaseAccelerationStructure((SDL_GPURenderer *)renderer, destinations[j]);
+                destinations[j] = NULL;
+            }
+            CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateAccelerationStructureKHR, false);
+        }
+        dst->storage->accelerationStructure = dst;
+
+        VkAccelerationStructureDeviceAddressInfoKHR addressInfo;
+        addressInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+        addressInfo.pNext = NULL;
+        addressInfo.accelerationStructure = dst->handle;
+        dst->address = renderer->vkGetAccelerationStructureDeviceAddressKHR(renderer->logicalDevice, &addressInfo);
+        dst->header.storage_size = (Uint64)compactedSize;
+        destinations[i] = (SDL_GPUAccelerationStructure *)dst;
+    }
+
+    VULKAN_INTERNAL_BeginPassTimestamps(vulkanCommandBuffer);
+
+    VULKAN_INTERNAL_AccelerationStructureBarrier(
+        renderer,
+        vulkanCommandBuffer,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+
+    for (Uint32 i = 0; i < numCompacts; i += 1) {
+        VulkanAccelerationStructure *src = (VulkanAccelerationStructure *)sources[i];
+        VulkanAccelerationStructure *dst = (VulkanAccelerationStructure *)destinations[i];
+        VkCopyAccelerationStructureInfoKHR copyInfo;
+        SDL_zero(copyInfo);
+        copyInfo.sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR;
+        copyInfo.src = src->handle;
+        copyInfo.dst = dst->handle;
+        copyInfo.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+        renderer->vkCmdCopyAccelerationStructureKHR(vulkanCommandBuffer->commandBuffer, &copyInfo);
+        VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, src->storage);
+        VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, dst->storage);
+    }
+
     VULKAN_INTERNAL_AccelerationStructureBarrier(
         renderer,
         vulkanCommandBuffer,
@@ -9833,6 +10151,7 @@ static void VULKAN_BuildAccelerationStructures(
         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     VULKAN_INTERNAL_EndPassTimestamps(vulkanCommandBuffer);
+    return true;
 }
 
 static void VULKAN_BindComputeAccelerationStructures(
@@ -10564,6 +10883,10 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
     commandBuffer->timestampWrites = NULL;
     commandBuffer->timestampWriteCount = 0;
     commandBuffer->timestampWriteCapacity = 0;
+
+    commandBuffer->compactionBatches = NULL;
+    commandBuffer->compactionBatchCount = 0;
+    commandBuffer->compactionBatchCapacity = 0;
 
     commandBuffer->computeTextureArray = NULL;
     commandBuffer->computeTextureArrayCapacity = 0;
@@ -11725,6 +12048,30 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
     commandBuffer->pendingTimestampWrite.pool = NULL;
     commandBuffer->activeTimestampWrite.pool = NULL;
 
+    // Acceleration structure compaction query pools of a completed command buffer are now readable
+    for (Uint32 i = 0; i < commandBuffer->compactionBatchCount; i += 1) {
+        VulkanCompactionBatch *batch = commandBuffer->compactionBatches[i];
+        if (!cancel && batch->pool != VK_NULL_HANDLE && batch->count > 0) {
+            if (renderer->vkGetQueryPoolResults(
+                    renderer->logicalDevice,
+                    batch->pool,
+                    0,
+                    batch->count,
+                    batch->count * sizeof(Uint64),
+                    batch->sizes,
+                    sizeof(Uint64),
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                SDL_SetAtomicInt(&batch->ready, 1);
+            }
+        }
+        if (batch->pool != VK_NULL_HANDLE) {
+            renderer->vkDestroyQueryPool(renderer->logicalDevice, batch->pool, NULL);
+            batch->pool = VK_NULL_HANDLE;
+        }
+        VULKAN_INTERNAL_ReleaseCompactionBatch(batch);
+    }
+    commandBuffer->compactionBatchCount = 0;
+
     // Uniform buffers are now available
 
     SDL_LockMutex(renderer->acquireUniformBufferLock);
@@ -12618,7 +12965,7 @@ static inline Uint8 CheckDeviceExtensions(
         supports->ext = 1;                   \
     }
         CHECK(KHR_swapchain)
-        else CHECK(KHR_maintenance1) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr)
+        else CHECK(KHR_maintenance1) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr) else CHECK(EXT_memory_budget)
         else CHECK(KHR_acceleration_structure) else CHECK(KHR_ray_query) else CHECK(KHR_deferred_host_operations)
 #undef CHECK
     }
@@ -12636,6 +12983,7 @@ static inline Uint32 GetDeviceExtensionCount(VulkanExtensions *supports)
         supports->KHR_portability_subset +
         supports->MSFT_layered_driver +
         supports->EXT_texture_compression_astc_hdr +
+        supports->EXT_memory_budget +
         supports->KHR_acceleration_structure +
         supports->KHR_ray_query +
         supports->KHR_deferred_host_operations);
@@ -12656,6 +13004,7 @@ static inline void CreateDeviceExtensionArray(
     CHECK(KHR_portability_subset)
     CHECK(MSFT_layered_driver)
     CHECK(EXT_texture_compression_astc_hdr)
+    CHECK(EXT_memory_budget)
     CHECK(KHR_acceleration_structure)
     CHECK(KHR_ray_query)
     CHECK(KHR_deferred_host_operations)
@@ -13327,6 +13676,7 @@ static Uint8 VULKAN_INTERNAL_CreateInstance(VulkanRenderer *renderer, VulkanFeat
     if (features->wantsRayQueries && appInfo.apiVersion < VK_API_VERSION_1_2) {
         appInfo.apiVersion = VK_API_VERSION_1_2;
     }
+    renderer->instanceApiVersion = appInfo.apiVersion;
 
     createFlags = 0;
 
@@ -13892,6 +14242,20 @@ static Uint8 VULKAN_INTERNAL_DeterminePhysicalDevice(VulkanRenderer *renderer, V
 
     VULKAN_INTERNAL_CheckRayQueries(renderer, features);
 
+    // VK_EXT_memory_budget requires Vulkan 1.1 core or VK_KHR_get_physical_device_properties2.
+    {
+        const bool hasCoreMemProps2 =
+            renderer->instanceApiVersion >= VK_API_VERSION_1_1 &&
+            renderer->physicalDeviceProperties.properties.apiVersion >= VK_API_VERSION_1_1 &&
+            renderer->vkGetPhysicalDeviceMemoryProperties2 != NULL;
+        const bool hasKhrMemProps2 =
+            renderer->supportsPhysicalDeviceProperties2 &&
+            renderer->vkGetPhysicalDeviceMemoryProperties2KHR != NULL;
+        if (renderer->supports.EXT_memory_budget && !hasCoreMemProps2 && !hasKhrMemProps2) {
+            renderer->supports.EXT_memory_budget = 0;
+        }
+    }
+
     renderer->vkGetPhysicalDeviceMemoryProperties(
         renderer->physicalDevice,
         &renderer->memoryProperties);
@@ -14377,6 +14741,7 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
     // FIXME: just move this into this function
     result = (SDL_GPUDevice *)SDL_calloc(1, sizeof(SDL_GPUDevice));
     ASSIGN_DRIVER(VULKAN)
+    result->GetMemoryInfo = VULKAN_GetMemoryInfo;
     result->CreateTimestampQueryPool = VULKAN_CreateTimestampQueryPool;
     result->ReleaseTimestampQueryPool = VULKAN_ReleaseTimestampQueryPool;
     result->WritePassTimestamps = VULKAN_WritePassTimestamps;
@@ -14386,11 +14751,15 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
         result->CreateAccelerationStructure = VULKAN_CreateAccelerationStructure;
         result->ReleaseAccelerationStructure = VULKAN_ReleaseAccelerationStructure;
         result->BuildAccelerationStructures = VULKAN_BuildAccelerationStructures;
+        result->QueryAccelerationStructureCompactedSize = VULKAN_QueryAccelerationStructureCompactedSize;
+        result->CompactAccelerationStructures = VULKAN_CompactAccelerationStructures;
         result->BindComputeAccelerationStructures = VULKAN_BindComputeAccelerationStructures;
         result->BindComputeTextureArray = VULKAN_BindComputeTextureArray;
         result->BindComputeStorageBufferArray = VULKAN_BindComputeStorageBufferArray;
     }
     SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN, renderer->supportsRayQueries);
+    SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_MEMORY_INFO_BOOLEAN, true);
+    SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_ACCELERATION_STRUCTURE_COMPACTION_BOOLEAN, renderer->supportsRayQueries);
 
     result->driverData = (SDL_GPURenderer *)renderer;
     result->shader_formats = SDL_GPU_SHADERFORMAT_SPIRV;

@@ -547,6 +547,17 @@ typedef struct MetalBufferContainer
     char *debugName;
 } MetalBufferContainer;
 
+typedef struct MetalCompactionBatch
+{
+    SDL_Mutex *mutex;
+    id<MTLCommandBuffer> commandBuffer;
+    id<MTLBuffer> sizeBuffer;
+    Uint64 *sizes;
+    Uint32 count;
+    SDL_AtomicInt ready;
+    SDL_AtomicInt refs;
+} MetalCompactionBatch;
+
 typedef struct MetalAccelerationStructure
 {
     AccelerationStructureCommonHeader header;
@@ -559,6 +570,9 @@ typedef struct MetalAccelerationStructure
     MetalBufferContainer *instances;
     // Top level: the bottom level structures its last build placed
     NSArray *bottomLevels;
+    // Bottom level (allow_compaction): batch holding the compacted size once the build completes
+    MetalCompactionBatch *compactionBatch;
+    Uint32 compactionSlot;
 } MetalAccelerationStructure;
 
 typedef struct MetalUniformBuffer
@@ -668,6 +682,11 @@ typedef struct MetalCommandBuffer
     MetalTimestampWrite *timestampWrites;
     Uint32 timestampWriteCount;
     Uint32 timestampWriteCapacity;
+
+    // Acceleration Structure Compaction Size Queries
+    MetalCompactionBatch **compactionBatches;
+    Uint32 compactionBatchCount;
+    Uint32 compactionBatchCapacity;
 } MetalCommandBuffer;
 
 typedef struct MetalSampler
@@ -796,6 +815,7 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
         SDL_free(commandBuffer->usedUniformBuffers);
         SDL_free(commandBuffer->windowDatas);
         SDL_free(commandBuffer->timestampWrites);
+        SDL_free(commandBuffer->compactionBatches);
         SDL_free(commandBuffer);
     }
     SDL_free(renderer->availableCommandBuffers);
@@ -830,6 +850,52 @@ static SDL_PropertiesID METAL_GetDeviceProperties(SDL_GPUDevice *device)
 {
     MetalRenderer *renderer = (MetalRenderer *)device->driverData;
     return renderer->props;
+}
+
+static bool METAL_GetMemoryInfo(
+    SDL_GPURenderer *driverData,
+    SDL_GPUMemoryInfo *info)
+{
+    @autoreleasepool {
+        MetalRenderer *renderer = (MetalRenderer *)driverData;
+        id<MTLDevice> device = renderer->device;
+
+#if defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_IOS)
+        if (@available(macOS 10.15, iOS 13.0, *)) {
+            info->unified_memory = [device hasUnifiedMemory] ? true : false;
+        }
+#else
+        info->unified_memory = true;
+#endif
+
+#if defined(SDL_PLATFORM_MACOS)
+        if (@available(macOS 10.12, *)) {
+            info->budget_bytes = (Uint64)[device recommendedMaxWorkingSetSize];
+        }
+        if (@available(macOS 10.13, *)) {
+            info->current_usage_bytes = (Uint64)[device currentAllocatedSize];
+        }
+#elif defined(SDL_PLATFORM_IOS)
+        if (@available(iOS 16.0, *)) {
+            info->budget_bytes = (Uint64)[device recommendedMaxWorkingSetSize];
+        }
+        if (@available(iOS 11.0, *)) {
+            info->current_usage_bytes = (Uint64)[device currentAllocatedSize];
+        }
+#else
+        if (@available(tvOS 11.0, *)) {
+            info->current_usage_bytes = (Uint64)[device currentAllocatedSize];
+        }
+#endif
+
+        info->budget_valid = (info->budget_bytes > 0);
+        if (info->unified_memory) {
+            info->device_local_bytes = (Uint64)[[NSProcessInfo processInfo] physicalMemory];
+        } else {
+            info->device_local_bytes = info->budget_bytes;
+        }
+        return true;
+    }
 }
 
 // Resource tracking
@@ -3925,6 +3991,41 @@ static MTLAccelerationStructureDescriptor *METAL_INTERNAL_TopLevelDescriptor(
     return descriptor;
 }
 
+static void METAL_INTERNAL_ReleaseCompactionBatch(MetalCompactionBatch *batch)
+{
+    if (batch == NULL) {
+        return;
+    }
+    if (SDL_AtomicDecRef(&batch->refs)) {
+        @autoreleasepool {
+            batch->commandBuffer = nil;
+            batch->sizeBuffer = nil;
+        }
+        SDL_free(batch->sizes);
+        SDL_DestroyMutex(batch->mutex);
+        SDL_free(batch);
+    }
+}
+
+static void METAL_INTERNAL_ResolveCompactionBatch(
+    MetalCompactionBatch *batch,
+    bool completed)
+{
+    SDL_LockMutex(batch->mutex);
+    if (!SDL_GetAtomicInt(&batch->ready)) {
+        if (completed || (batch->commandBuffer != nil && batch->commandBuffer.status == MTLCommandBufferStatusCompleted)) {
+            if (batch->sizeBuffer != nil) {
+                const Uint64 *src = (const Uint64 *)[batch->sizeBuffer contents];
+                SDL_memcpy(batch->sizes, src, batch->count * sizeof(Uint64));
+                batch->sizeBuffer = nil;
+            }
+            batch->commandBuffer = nil;
+            SDL_SetAtomicInt(&batch->ready, 1);
+        }
+    }
+    SDL_UnlockMutex(batch->mutex);
+}
+
 static void METAL_ReleaseAccelerationStructure(
     SDL_GPURenderer *driverData,
     SDL_GPUAccelerationStructure *accelerationStructure)
@@ -3933,6 +4034,10 @@ static void METAL_ReleaseAccelerationStructure(
         MetalAccelerationStructure *structure = (MetalAccelerationStructure *)accelerationStructure;
 
         // Command buffers that still use the native objects hold references of their own.
+        if (structure->compactionBatch != NULL) {
+            METAL_INTERNAL_ReleaseCompactionBatch(structure->compactionBatch);
+            structure->compactionBatch = NULL;
+        }
         if (structure->instances != NULL) {
             METAL_ReleaseBuffer(driverData, (SDL_GPUBuffer *)structure->instances);
         }
@@ -3956,6 +4061,9 @@ static SDL_GPUAccelerationStructure *METAL_CreateAccelerationStructure(
 
         structure->header.type = createinfo->type;
         structure->header.allow_update = createinfo->allow_update;
+        structure->header.allow_compaction = !isTopLevel && !createinfo->allow_update &&
+            createinfo->props != 0 &&
+            SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_ACCELERATIONSTRUCTURE_CREATE_ALLOW_COMPACTION_BOOLEAN, false);
         if (isTopLevel) {
             structure->header.max_instances = createinfo->max_instances;
             structure->instances = METAL_INTERNAL_CreateBufferContainer(
@@ -3989,6 +4097,7 @@ static SDL_GPUAccelerationStructure *METAL_CreateAccelerationStructure(
             METAL_ReleaseAccelerationStructure(driverData, (SDL_GPUAccelerationStructure *)structure);
             SET_STRING_ERROR_AND_RETURN("Could not create acceleration structure", NULL);
         }
+        structure->header.storage_size = (Uint64)[(id<MTLAccelerationStructure>)structure->handle size];
 
         return (SDL_GPUAccelerationStructure *)structure;
     }
@@ -4061,6 +4170,47 @@ static void METAL_BuildAccelerationStructures(
             encoder = [metalCommandBuffer->handle accelerationStructureCommandEncoder];
         }
 
+        Uint32 compactCount = 0;
+        for (Uint32 i = 0; i < numBuilds; i += 1) {
+            const MetalAccelerationStructure *structure = (const MetalAccelerationStructure *)buildInfos[i].acceleration_structure;
+            if (structure->header.allow_compaction) {
+                compactCount += 1;
+            }
+        }
+        MetalCompactionBatch *compactionBatch = NULL;
+        if (compactCount > 0) {
+            id<MTLBuffer> sizeBuffer = [renderer->device newBufferWithLength:(NSUInteger)compactCount * sizeof(Uint64)
+                                                                     options:MTLResourceStorageModeShared];
+            if (sizeBuffer != nil) {
+                compactionBatch = SDL_calloc(1, sizeof(MetalCompactionBatch));
+                if (compactionBatch != NULL) {
+                    compactionBatch->mutex = SDL_CreateMutex();
+                    compactionBatch->sizes = SDL_calloc(compactCount, sizeof(Uint64));
+                    if (compactionBatch->mutex != NULL && compactionBatch->sizes != NULL) {
+                        compactionBatch->sizeBuffer = sizeBuffer;
+                        compactionBatch->count = compactCount;
+                        SDL_SetAtomicInt(&compactionBatch->refs, 1);
+                        if (metalCommandBuffer->compactionBatchCount >= metalCommandBuffer->compactionBatchCapacity) {
+                            metalCommandBuffer->compactionBatchCapacity = SDL_max(metalCommandBuffer->compactionBatchCapacity * 2, 4);
+                            metalCommandBuffer->compactionBatches = SDL_realloc(
+                                metalCommandBuffer->compactionBatches,
+                                metalCommandBuffer->compactionBatchCapacity * sizeof(MetalCompactionBatch *));
+                        }
+                        metalCommandBuffer->compactionBatches[metalCommandBuffer->compactionBatchCount] = compactionBatch;
+                        metalCommandBuffer->compactionBatchCount += 1;
+                    } else {
+                        SDL_free(compactionBatch->sizes);
+                        if (compactionBatch->mutex != NULL) {
+                            SDL_DestroyMutex(compactionBatch->mutex);
+                        }
+                        SDL_free(compactionBatch);
+                        compactionBatch = NULL;
+                    }
+                }
+            }
+        }
+        Uint32 compactSlot = 0;
+
         for (Uint32 i = 0; i < numBuilds; i += 1) {
             const SDL_GPUAccelerationStructureBuildInfo *info = &buildInfos[i];
             MetalAccelerationStructure *structure = (MetalAccelerationStructure *)info->acceleration_structure;
@@ -4116,9 +4266,112 @@ static void METAL_BuildAccelerationStructures(
                                       scratchBuffer:scratch
                                 scratchBufferOffset:0];
             }
+
+            if (structure->header.allow_compaction) {
+                if (structure->compactionBatch != NULL) {
+                    METAL_INTERNAL_ReleaseCompactionBatch(structure->compactionBatch);
+                    structure->compactionBatch = NULL;
+                }
+                structure->header.compacted_size = 0;
+                if (compactionBatch != NULL) {
+                    (void)SDL_AtomicIncRef(&compactionBatch->refs);
+                    structure->compactionBatch = compactionBatch;
+                    structure->compactionSlot = compactSlot;
+                    [encoder writeCompactedAccelerationStructureSize:handle
+                                                            toBuffer:compactionBatch->sizeBuffer
+                                                              offset:(NSUInteger)compactSlot * sizeof(Uint64)
+                                                        sizeDataType:MTLDataTypeULong];
+                    compactSlot += 1;
+                }
+            }
         }
 
         [encoder endEncoding];
+    }
+}
+
+API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0))
+static Uint64 METAL_QueryAccelerationStructureCompactedSize(
+    SDL_GPURenderer *driverData,
+    SDL_GPUAccelerationStructure *accelerationStructure)
+{
+    (void)driverData;
+    MetalAccelerationStructure *structure = (MetalAccelerationStructure *)accelerationStructure;
+    if (structure->header.compacted_size > 0) {
+        return structure->header.compacted_size;
+    }
+    MetalCompactionBatch *batch = structure->compactionBatch;
+    if (batch == NULL) {
+        return 0;
+    }
+    if (!SDL_GetAtomicInt(&batch->ready)) {
+        METAL_INTERNAL_ResolveCompactionBatch(batch, false);
+    }
+    if (!SDL_GetAtomicInt(&batch->ready)) {
+        return 0;
+    }
+    structure->header.compacted_size = batch->sizes[structure->compactionSlot];
+    structure->compactionBatch = NULL;
+    METAL_INTERNAL_ReleaseCompactionBatch(batch);
+    return structure->header.compacted_size;
+}
+
+API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0))
+static bool METAL_CompactAccelerationStructures(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUAccelerationStructure *const *sources,
+    SDL_GPUAccelerationStructure **destinations,
+    Uint32 numCompacts)
+{
+    @autoreleasepool {
+        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+        MetalRenderer *renderer = metalCommandBuffer->renderer;
+
+        for (Uint32 i = 0; i < numCompacts; i += 1) {
+            const MetalAccelerationStructure *src = (const MetalAccelerationStructure *)sources[i];
+            MetalAccelerationStructure *dst = SDL_calloc(1, sizeof(MetalAccelerationStructure));
+            if (dst == NULL) {
+                for (Uint32 j = 0; j < i; j += 1) {
+                    METAL_ReleaseAccelerationStructure((SDL_GPURenderer *)renderer, destinations[j]);
+                    destinations[j] = NULL;
+                }
+                return false;
+            }
+            dst->handle = [renderer->device newAccelerationStructureWithSize:(NSUInteger)src->header.compacted_size];
+            if (dst->handle == nil) {
+                SDL_free(dst);
+                for (Uint32 j = 0; j < i; j += 1) {
+                    METAL_ReleaseAccelerationStructure((SDL_GPURenderer *)renderer, destinations[j]);
+                    destinations[j] = NULL;
+                }
+                SET_STRING_ERROR_AND_RETURN("Could not create compacted acceleration structure", false);
+            }
+            dst->header.storage_size = (Uint64)[(id<MTLAccelerationStructure>)dst->handle size];
+            destinations[i] = (SDL_GPUAccelerationStructure *)dst;
+        }
+
+        id<MTLAccelerationStructureCommandEncoder> encoder = nil;
+        MetalTimestampWrite timestampWrite;
+        if (METAL_INTERNAL_TakePendingTimestampWrite(metalCommandBuffer, &timestampWrite)) {
+            MTLAccelerationStructurePassDescriptor *passDescriptor = [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+            passDescriptor.sampleBufferAttachments[0].sampleBuffer = timestampWrite.pool->handle;
+            passDescriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex = timestampWrite.beginIndex;
+            passDescriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex = timestampWrite.endIndex;
+            encoder = [metalCommandBuffer->handle accelerationStructureCommandEncoderWithDescriptor:passDescriptor];
+        }
+        if (encoder == nil) {
+            encoder = [metalCommandBuffer->handle accelerationStructureCommandEncoder];
+        }
+
+        for (Uint32 i = 0; i < numCompacts; i += 1) {
+            const MetalAccelerationStructure *src = (const MetalAccelerationStructure *)sources[i];
+            MetalAccelerationStructure *dst = (MetalAccelerationStructure *)destinations[i];
+            [encoder copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)src->handle
+                                 toAccelerationStructure:(id<MTLAccelerationStructure>)dst->handle];
+        }
+
+        [encoder endEncoding];
+        return true;
     }
 }
 
@@ -4289,6 +4542,12 @@ static void METAL_INTERNAL_CleanCommandBuffer(
     // Reset timestamp queries
     commandBuffer->pendingTimestampWrite.pool = NULL;
     commandBuffer->timestampWriteCount = 0;
+
+    // Release any compaction batches that were not submitted (e.g. cancelled command buffer)
+    for (i = 0; i < commandBuffer->compactionBatchCount; i += 1) {
+        METAL_INTERNAL_ReleaseCompactionBatch(commandBuffer->compactionBatches[i]);
+    }
+    commandBuffer->compactionBatchCount = 0;
 
     // Reset bindings
     for (i = 0; i < MAX_VERTEX_BUFFERS; i += 1) {
@@ -4958,6 +5217,49 @@ static bool METAL_INTERNAL_Submit(
             }];
         }
 
+        // Resolve acceleration structure compacted sizes once the GPU finishes the build,
+        // and keep commandBuffer handle on each batch so Query after WaitForFences cannot race.
+        if (metalCommandBuffer->compactionBatchCount > 0) {
+            const Uint32 batchCount = metalCommandBuffer->compactionBatchCount;
+            MetalCompactionBatch **batches = SDL_malloc(sizeof(MetalCompactionBatch *) * batchCount);
+            if (batches == NULL) {
+                for (Uint32 i = 0; i < batchCount; i += 1) {
+                    MetalCompactionBatch *batch = metalCommandBuffer->compactionBatches[i];
+                    SDL_LockMutex(batch->mutex);
+                    batch->commandBuffer = nil;
+                    batch->sizeBuffer = nil;
+                    SDL_UnlockMutex(batch->mutex);
+                    METAL_INTERNAL_ReleaseCompactionBatch(batch);
+                }
+                metalCommandBuffer->compactionBatchCount = 0;
+            } else {
+                SDL_memcpy(batches, metalCommandBuffer->compactionBatches, sizeof(MetalCompactionBatch *) * batchCount);
+                metalCommandBuffer->compactionBatchCount = 0;
+                for (Uint32 i = 0; i < batchCount; i += 1) {
+                    SDL_LockMutex(batches[i]->mutex);
+                    batches[i]->commandBuffer = metalCommandBuffer->handle;
+                    SDL_UnlockMutex(batches[i]->mutex);
+                }
+                [metalCommandBuffer->handle addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+                  @autoreleasepool {
+                      const bool completed = (buffer.status == MTLCommandBufferStatusCompleted);
+                      for (Uint32 i = 0; i < batchCount; i += 1) {
+                          if (completed) {
+                              METAL_INTERNAL_ResolveCompactionBatch(batches[i], true);
+                          } else {
+                              SDL_LockMutex(batches[i]->mutex);
+                              batches[i]->commandBuffer = nil;
+                              batches[i]->sizeBuffer = nil;
+                              SDL_UnlockMutex(batches[i]->mutex);
+                          }
+                          METAL_INTERNAL_ReleaseCompactionBatch(batches[i]);
+                      }
+                      SDL_free(batches);
+                  }
+                }];
+            }
+        }
+
         // Submit the command buffer
         [metalCommandBuffer->handle commit];
         metalCommandBuffer->handle = nil;
@@ -5464,6 +5766,8 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
                                            device.supportsRaytracing;
         }
         SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_RAY_QUERIES_BOOLEAN, renderer->supportsRayQueries);
+        SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_MEMORY_INFO_BOOLEAN, true);
+        SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_ACCELERATION_STRUCTURE_COMPACTION_BOOLEAN, renderer->supportsRayQueries);
         if (verboseLogs) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");
         }
@@ -5541,6 +5845,7 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
 
         SDL_GPUDevice *result = SDL_calloc(1, sizeof(SDL_GPUDevice));
         ASSIGN_DRIVER(METAL)
+        result->GetMemoryInfo = METAL_GetMemoryInfo;
         result->CreateTimestampQueryPool = METAL_CreateTimestampQueryPool;
         result->ReleaseTimestampQueryPool = METAL_ReleaseTimestampQueryPool;
         result->WritePassTimestamps = METAL_WritePassTimestamps;
@@ -5559,6 +5864,8 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
                 result->CreateAccelerationStructure = METAL_CreateAccelerationStructure;
                 result->ReleaseAccelerationStructure = METAL_ReleaseAccelerationStructure;
                 result->BuildAccelerationStructures = METAL_BuildAccelerationStructures;
+                result->QueryAccelerationStructureCompactedSize = METAL_QueryAccelerationStructureCompactedSize;
+                result->CompactAccelerationStructures = METAL_CompactAccelerationStructures;
                 result->BindComputeAccelerationStructures = METAL_BindComputeAccelerationStructures;
                 result->BindComputeTextureArray = METAL_BindComputeTextureArray;
                 result->BindComputeStorageBufferArray = METAL_BindComputeStorageBufferArray;
